@@ -14,6 +14,8 @@ if test_database_url and test_database_url == development_database_url:
     raise RuntimeError("TEST_DATABASE_URL must be separate from DATABASE_URL")
 
 os.environ["DATABASE_URL"] = test_database_url or "sqlite://"
+os.environ["JWT_SECRET_KEY"] = "test-only-secret-never-use-outside-tests"
+os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
 
 from backend.app.main import Base, app, get_db
 

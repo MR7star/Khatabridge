@@ -1,10 +1,14 @@
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jwt.exceptions import InvalidTokenError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pwdlib import PasswordHash
 from sqlalchemy import (
     CheckConstraint,
     Date,
@@ -18,11 +22,29 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, relationship, sessionmaker
+from sqlalchemy.exc import IntegrityError
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be set to a PostgreSQL connection URL")
+
+JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+if not JWT_SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY must be set to sign access tokens")
+
+try:
+    ACCESS_TOKEN_EXPIRE_MINUTES = int(
+        os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+    )
+except ValueError as exc:
+    raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer") from exc
+if ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+    raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer")
+
+JWT_ALGORITHM = "HS256"
+password_hasher = PasswordHash.recommended()
+bearer_scheme = HTTPBearer(auto_error=False)
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine)
@@ -109,6 +131,18 @@ class TransactionCreate(BaseModel):
     category: str | None = Field(default=None, min_length=1)
 
 
+class AuthCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    login_identifier: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=8, max_length=1024)
+
+    @field_validator("login_identifier", mode="before")
+    @classmethod
+    def trim_login_identifier(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
 @app.get("/")
 def root():
     return {"message": "Welcome to KhataBridge"}
@@ -117,6 +151,90 @@ def root():
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+
+@app.post("/auth/register", status_code=status.HTTP_201_CREATED)
+def register(credentials: AuthCredentials, db: Session = Depends(get_db)):
+    user = User(
+        login_identifier=credentials.login_identifier,
+        password_hash=password_hasher.hash(credentials.password),
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Login identifier already registered",
+        ) from None
+    db.refresh(user)
+    return {"id": user.id, "login_identifier": user.login_identifier}
+
+
+@app.post("/auth/login")
+def login(credentials: AuthCredentials, db: Session = Depends(get_db)):
+    user = (
+        db.query(User)
+        .filter(User.login_identifier == credentials.login_identifier)
+        .first()
+    )
+    if user is None or not password_hasher.verify(
+        credentials.password, user.password_hash
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect login identifier or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return {
+        "access_token": create_access_token(user.id),
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    }
+
+
+def create_access_token(user_id: int) -> str:
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    return jwt.encode(
+        {"sub": str(user_id), "iat": now, "exp": expires_at},
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise unauthorized
+
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["sub", "exp"]},
+        )
+        subject = payload.get("sub")
+        user_id = int(subject) if isinstance(subject, str) else None
+    except (InvalidTokenError, TypeError, ValueError):
+        raise unauthorized from None
+
+    if user_id is None:
+        raise unauthorized
+    user = db.get(User, user_id)
+    if user is None:
+        raise unauthorized
+    return user
 
 
 @app.post("/businesses")

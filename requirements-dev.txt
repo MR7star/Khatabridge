@@ -3,3 +3,5 @@ httpx
 sqlalchemy
 psycopg[binary]
 alembic
+pwdlib[argon2]
+PyJWT

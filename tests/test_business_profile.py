@@ -1,33 +1,4 @@
-import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
-from backend.app.main import Base, app, get_db
-
-
-@pytest.fixture
-def client(tmp_path):
-    database_path = tmp_path / "test_businesses.db"
-    test_engine = create_engine(
-        f"sqlite:///{database_path}", connect_args={"check_same_thread": False}
-    )
-    TestingSessionLocal = sessionmaker(bind=test_engine)
-    Base.metadata.create_all(bind=test_engine)
-
-    def override_get_db():
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        yield TestClient(app)
-    finally:
-        app.dependency_overrides.clear()
-        test_engine.dispose()
+from backend.app.main import app
 
 
 def test_root_returns_welcome_message(client):

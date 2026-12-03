@@ -169,3 +169,105 @@ def test_get_current_user_rejects_missing_bearer_token(auth_probe_client):
 
     assert response.status_code == 401
     assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_get_current_user_rejects_token_signed_by_wrong_key(auth_probe_client):
+    probe_client, _ = auth_probe_client
+    token = jwt.encode(
+        {
+            "sub": "1",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        },
+        "wrong-signing-key-that-is-at-least-32-bytes-long",
+        algorithm=JWT_ALGORITHM,
+    )
+
+    response = probe_client.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_get_current_user_rejects_tampered_signature(auth_probe_client):
+    probe_client, _ = auth_probe_client
+    token = create_access_token(1)
+    header, payload, signature = token.split(".")
+    replacement = "A" if signature[0] != "A" else "B"
+    tampered_token = ".".join((header, payload, replacement + signature[1:]))
+
+    response = probe_client.get(
+        "/protected", headers={"Authorization": f"Bearer {tampered_token}"}
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Could not validate credentials"}
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"sub": "1"},
+        {"exp": datetime.now(timezone.utc) + timedelta(minutes=5)},
+    ],
+    ids=["missing-expiration", "missing-subject"],
+)
+def test_get_current_user_rejects_missing_required_claims(auth_probe_client, claims):
+    probe_client, _ = auth_probe_client
+    token = jwt.encode(claims, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+    response = probe_client.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_get_current_user_rejects_invalid_subject(auth_probe_client):
+    probe_client, _ = auth_probe_client
+    token = jwt.encode(
+        {
+            "sub": "not-a-user-id",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+
+    response = probe_client.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_get_current_user_rejects_token_for_deleted_user(auth_probe_client):
+    probe_client, session_factory = auth_probe_client
+    with session_factory() as db:
+        user = User(
+            login_identifier="deleted@example.test",
+            password_hash="argon2id$test-hash",
+        )
+        db.add(user)
+        db.commit()
+        user_id = user.id
+        token = create_access_token(user_id)
+        db.delete(user)
+        db.commit()
+
+    response = probe_client.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Could not validate credentials"}
+
+
+def test_auth_endpoints_reject_oversized_and_malformed_requests(client):
+    oversized = client.post(
+        "/auth/register",
+        json={"login_identifier": "large@example.test", "password": "x" * 10000},
+    )
+    malformed = client.post(
+        "/auth/login",
+        content='{"login_identifier":',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert oversized.status_code == 422
+    assert malformed.status_code == 422

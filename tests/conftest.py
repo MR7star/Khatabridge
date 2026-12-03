@@ -1,4 +1,5 @@
 import os
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,12 +17,45 @@ if test_database_url and test_database_url == development_database_url:
 os.environ["DATABASE_URL"] = test_database_url or "sqlite://"
 os.environ["JWT_SECRET_KEY"] = "test-only-secret-never-use-outside-tests"
 os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+os.environ["RATE_LIMIT_STORAGE_URL"] = "redis://localhost:6379/15"
+os.environ["LOGIN_LIMIT_PER_IDENTIFIER"] = "2"
+os.environ["LOGIN_LIMIT_PER_IP"] = "100"
+os.environ["LOGIN_LIMIT_WINDOW_SECONDS"] = "1"
+os.environ["REGISTRATION_LIMIT_PER_IP"] = "2"
+os.environ["REGISTRATION_LIMIT_WINDOW_SECONDS"] = "1"
 
-from backend.app.main import Base, User, app, create_access_token, get_db
+from backend.app.main import (
+    Base,
+    User,
+    app,
+    create_access_token,
+    get_db,
+    get_rate_limit_store,
+)
+
+
+class TestRateLimitStore:
+    def __init__(self):
+        self.counters = {}
+
+    def eval(self, _script, _key_count, key, window_seconds):
+        now = time.monotonic()
+        count, expires_at = self.counters.get(key, (0, 0))
+        if now >= expires_at:
+            count, expires_at = 0, now + int(window_seconds)
+        count += 1
+        self.counters[key] = (count, expires_at)
+        ttl = max(1, int(expires_at - now + 0.999))
+        return [count, ttl]
 
 
 @pytest.fixture
-def test_db_session_factory(tmp_path):
+def test_rate_limit_store():
+    return TestRateLimitStore()
+
+
+@pytest.fixture
+def test_db_session_factory(tmp_path, test_rate_limit_store):
     configured_test_database_url = os.environ.get("TEST_DATABASE_URL")
     if configured_test_database_url:
         database_url = configured_test_database_url
@@ -47,6 +81,7 @@ def test_db_session_factory(tmp_path):
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_rate_limit_store] = lambda: test_rate_limit_store
     try:
         yield TestingSessionLocal
     finally:

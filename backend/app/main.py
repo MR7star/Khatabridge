@@ -1,10 +1,17 @@
 import os
+import hashlib
+import hmac
+import re
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
+from urllib.parse import urlsplit
 
 import jwt
+import redis
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import InvalidTokenError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -22,16 +29,25 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, relationship, sessionmaker
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be set to a PostgreSQL connection URL")
 
-JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
-if not JWT_SECRET_KEY:
-    raise RuntimeError("JWT_SECRET_KEY must be set to sign access tokens")
+def validate_jwt_secret(value: str | None) -> str:
+    secret = value.strip() if value else ""
+    normalized = re.sub(r"[^a-z0-9]", "", secret.lower())
+    placeholders = ("placeholder", "replace", "example", "changeme", "yoursecret", "password")
+    if len(secret.encode("utf-8")) < 32 or any(marker in normalized for marker in placeholders):
+        raise RuntimeError(
+            "JWT_SECRET_KEY must be a non-placeholder secret of at least 32 bytes"
+        )
+    return secret
+
+
+JWT_SECRET_KEY = validate_jwt_secret(os.environ.get("JWT_SECRET_KEY"))
 
 try:
     ACCESS_TOKEN_EXPIRE_MINUTES = int(
@@ -45,6 +61,68 @@ if ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
 JWT_ALGORITHM = "HS256"
 password_hasher = PasswordHash.recommended()
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def positive_int_setting(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
+
+
+def validate_rate_limit_storage_url(value: str | None) -> str:
+    url = value.strip() if value else ""
+    try:
+        parsed = urlsplit(url)
+        valid_port = parsed.port is None or 1 <= parsed.port <= 65535
+    except ValueError:
+        valid_port = False
+        parsed = None
+    if (
+        not url
+        or parsed is None
+        or parsed.scheme not in {"redis", "rediss"}
+        or not parsed.hostname
+        or not valid_port
+    ):
+        raise RuntimeError(
+            "RATE_LIMIT_STORAGE_URL must be a valid redis:// or rediss:// URL"
+        )
+    return url
+
+
+RATE_LIMIT_STORAGE_URL = validate_rate_limit_storage_url(
+    os.environ.get("RATE_LIMIT_STORAGE_URL")
+)
+
+LOGIN_LIMIT_PER_IDENTIFIER = positive_int_setting("LOGIN_LIMIT_PER_IDENTIFIER", 5)
+LOGIN_LIMIT_PER_IP = positive_int_setting("LOGIN_LIMIT_PER_IP", 30)
+LOGIN_LIMIT_WINDOW_SECONDS = positive_int_setting("LOGIN_LIMIT_WINDOW_SECONDS", 900)
+REGISTRATION_LIMIT_PER_IP = positive_int_setting("REGISTRATION_LIMIT_PER_IP", 5)
+REGISTRATION_LIMIT_WINDOW_SECONDS = positive_int_setting(
+    "REGISTRATION_LIMIT_WINDOW_SECONDS", 3600
+)
+
+rate_limit_redis = redis.Redis.from_url(
+    RATE_LIMIT_STORAGE_URL,
+    socket_connect_timeout=2,
+    socket_timeout=2,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    try:
+        rate_limit_redis.ping()
+    except redis.RedisError:
+        raise RuntimeError("Unable to connect to configured rate-limit Redis storage") from None
+    yield
+
+
+app = FastAPI(title="KhataBridge API", lifespan=lifespan)
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine)
@@ -101,15 +179,53 @@ class Transaction(Base):
     created_at = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
-app = FastAPI(title="KhataBridge API")
-
-
 def get_db():
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
+
+
+def get_rate_limit_store():
+    return rate_limit_redis
+
+
+_FIXED_WINDOW_COUNTER = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+local ttl = redis.call('TTL', KEYS[1])
+return {count, ttl}
+"""
+
+
+def rate_limit_key(namespace: str, value: str) -> str:
+    digest = hmac.new(
+        JWT_SECRET_KEY.encode("utf-8"), value.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"khatabridge:ratelimit:{namespace}:{digest}"
+
+
+def check_rate_limits(store, limits: list[tuple[str, int]], window_seconds: int):
+    exceeded_ttls = []
+    for key, limit in limits:
+        count, ttl = store.eval(_FIXED_WINDOW_COUNTER, 1, key, window_seconds)
+        if int(count) > limit:
+            exceeded_ttls.append(max(1, int(ttl)))
+    if exceeded_ttls:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Try again later.",
+            headers={"Retry-After": str(max(exceeded_ttls))},
+        )
+
+
+def client_ip(request: Request) -> str:
+    if request.client is None:
+        return "unknown"
+    return request.client.host
 
 
 class BusinessProfile(BaseModel):
@@ -135,12 +251,45 @@ class AuthCredentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     login_identifier: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=8, max_length=1024)
+    password: str = Field(min_length=12, max_length=128)
 
     @field_validator("login_identifier", mode="before")
     @classmethod
     def trim_login_identifier(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("password")
+    @classmethod
+    def reject_whitespace_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password must not be whitespace only")
+        return value
+
+
+DATABASE_ERROR_DETAIL = "An unexpected database error occurred"
+
+
+def is_duplicate_login_identifier_error(error: IntegrityError, db: Session) -> bool:
+    constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    if constraint_name == "uq_users_login_identifier":
+        return True
+    return (
+        db.get_bind().dialect.name == "sqlite"
+        and str(error.orig) == "UNIQUE constraint failed: users.login_identifier"
+    )
+
+
+def commit_or_internal_error(db: Session, refresh=None):
+    try:
+        db.commit()
+        if refresh is not None:
+            db.refresh(refresh)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=DATABASE_ERROR_DETAIL,
+        ) from None
 
 
 @app.get("/")
@@ -154,7 +303,22 @@ def health_check():
 
 
 @app.post("/auth/register", status_code=status.HTTP_201_CREATED)
-def register(credentials: AuthCredentials, db: Session = Depends(get_db)):
+def register(
+    credentials: AuthCredentials,
+    request: Request,
+    rate_limit_store=Depends(get_rate_limit_store),
+    db: Session = Depends(get_db),
+):
+    check_rate_limits(
+        rate_limit_store,
+        [
+            (
+                rate_limit_key("registration-ip", client_ip(request)),
+                REGISTRATION_LIMIT_PER_IP,
+            )
+        ],
+        REGISTRATION_LIMIT_WINDOW_SECONDS,
+    )
     user = User(
         login_identifier=credentials.login_identifier,
         password_hash=password_hasher.hash(credentials.password),
@@ -162,18 +326,53 @@ def register(credentials: AuthCredentials, db: Session = Depends(get_db)):
     db.add(user)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as error:
+        db.rollback()
+        if is_duplicate_login_identifier_error(error, db):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Login identifier already registered",
+            ) from None
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=DATABASE_ERROR_DETAIL,
+        ) from None
+    except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Login identifier already registered",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=DATABASE_ERROR_DETAIL,
         ) from None
-    db.refresh(user)
+    try:
+        db.refresh(user)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=DATABASE_ERROR_DETAIL,
+        ) from None
     return {"id": user.id, "login_identifier": user.login_identifier}
 
 
 @app.post("/auth/login")
-def login(credentials: AuthCredentials, db: Session = Depends(get_db)):
+def login(
+    credentials: AuthCredentials,
+    request: Request,
+    rate_limit_store=Depends(get_rate_limit_store),
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    check_rate_limits(
+        rate_limit_store,
+        [
+            (
+                rate_limit_key("login-identifier", credentials.login_identifier),
+                LOGIN_LIMIT_PER_IDENTIFIER,
+            ),
+            (rate_limit_key("login-ip", ip), LOGIN_LIMIT_PER_IP),
+        ],
+        LOGIN_LIMIT_WINDOW_SECONDS,
+    )
     user = (
         db.query(User)
         .filter(User.login_identifier == credentials.login_identifier)
@@ -260,8 +459,7 @@ def create_business(
 ):
     business = Business(**profile.model_dump(), owner_id=current_user.id)
     db.add(business)
-    db.commit()
-    db.refresh(business)
+    commit_or_internal_error(db, business)
     return {"message": "Business profile received", "business": business_to_dict(business)}
 
 
@@ -282,8 +480,7 @@ def create_transaction(
         **transaction_data.model_dump(),
     )
     db.add(transaction)
-    db.commit()
-    db.refresh(transaction)
+    commit_or_internal_error(db, transaction)
     return {"transaction": transaction_to_dict(transaction)}
 
 

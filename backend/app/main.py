@@ -113,7 +113,7 @@ def get_db():
 
 
 class BusinessProfile(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     business_name: str = Field(min_length=1)
     owner_name: str = Field(min_length=1)
@@ -237,9 +237,28 @@ def get_current_user(
     return user
 
 
+def get_owned_business(
+    business_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Business:
+    business = (
+        db.query(Business)
+        .filter(Business.id == business_id, Business.owner_id == current_user.id)
+        .first()
+    )
+    if business is None:
+        raise HTTPException(status_code=404, detail="Business not found")
+    return business
+
+
 @app.post("/businesses")
-def create_business(profile: BusinessProfile, db: Session = Depends(get_db)):
-    business = Business(**profile.model_dump())
+def create_business(
+    profile: BusinessProfile,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    business = Business(**profile.model_dump(), owner_id=current_user.id)
     db.add(business)
     db.commit()
     db.refresh(business)
@@ -247,10 +266,7 @@ def create_business(profile: BusinessProfile, db: Session = Depends(get_db)):
 
 
 @app.get("/businesses/{business_id}")
-def get_business(business_id: int, db: Session = Depends(get_db)):
-    business = db.get(Business, business_id)
-    if business is None:
-        raise HTTPException(status_code=404, detail="Business not found")
+def get_business(business: Business = Depends(get_owned_business)):
     return {"business": business_to_dict(business)}
 
 
@@ -258,12 +274,13 @@ def get_business(business_id: int, db: Session = Depends(get_db)):
 def create_transaction(
     business_id: int,
     transaction_data: TransactionCreate,
+    business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
-    if db.get(Business, business_id) is None:
-        raise HTTPException(status_code=404, detail="Business not found")
-
-    transaction = Transaction(business_id=business_id, **transaction_data.model_dump())
+    transaction = Transaction(
+        business_id=business.id,
+        **transaction_data.model_dump(),
+    )
     db.add(transaction)
     db.commit()
     db.refresh(transaction)
@@ -274,13 +291,11 @@ def create_transaction(
 def list_transactions(
     business_id: int,
     category: str | None = None,
+    business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
-    if db.get(Business, business_id) is None:
-        raise HTTPException(status_code=404, detail="Business not found")
-
     transactions_query = db.query(Transaction).filter(
-        Transaction.business_id == business_id
+        Transaction.business_id == business.id
     )
     if category is not None:
         transactions_query = transactions_query.filter(
@@ -297,10 +312,9 @@ def business_summary(
     business_id: int,
     start_date: date | None = None,
     end_date: date | None = None,
+    business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
-    if db.get(Business, business_id) is None:
-        raise HTTPException(status_code=404, detail="Business not found")
     if start_date is not None and end_date is not None and start_date > end_date:
         raise HTTPException(
             status_code=422,
@@ -308,7 +322,7 @@ def business_summary(
         )
 
     amounts_by_type = db.query(Transaction.transaction_type, Transaction.amount).filter(
-        Transaction.business_id == business_id
+        Transaction.business_id == business.id
     )
     if start_date is not None:
         amounts_by_type = amounts_by_type.filter(Transaction.transaction_date >= start_date)
@@ -336,15 +350,16 @@ def business_summary(
 
 
 @app.get("/businesses/{business_id}/category-summary")
-def business_category_summary(business_id: int, db: Session = Depends(get_db)):
-    if db.get(Business, business_id) is None:
-        raise HTTPException(status_code=404, detail="Business not found")
-
+def business_category_summary(
+    business_id: int,
+    business: Business = Depends(get_owned_business),
+    db: Session = Depends(get_db),
+):
     transactions = db.query(
         Transaction.category,
         Transaction.transaction_type,
         Transaction.amount,
-    ).filter(Transaction.business_id == business_id)
+    ).filter(Transaction.business_id == business.id)
 
     category_totals = {}
     for category, transaction_type, amount in transactions:
@@ -385,10 +400,9 @@ def business_monthly_summary(
     business_id: int,
     start_date: date | None = None,
     end_date: date | None = None,
+    business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
-    if db.get(Business, business_id) is None:
-        raise HTTPException(status_code=404, detail="Business not found")
     if start_date is not None and end_date is not None and start_date > end_date:
         raise HTTPException(
             status_code=422,
@@ -399,7 +413,7 @@ def business_monthly_summary(
         Transaction.transaction_date,
         Transaction.transaction_type,
         Transaction.amount,
-    ).filter(Transaction.business_id == business_id)
+    ).filter(Transaction.business_id == business.id)
     if start_date is not None:
         transactions = transactions.filter(Transaction.transaction_date >= start_date)
     if end_date is not None:

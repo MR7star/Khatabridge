@@ -17,11 +17,11 @@ os.environ["DATABASE_URL"] = test_database_url or "sqlite://"
 os.environ["JWT_SECRET_KEY"] = "test-only-secret-never-use-outside-tests"
 os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
 
-from backend.app.main import Base, app, get_db
+from backend.app.main import Base, User, app, create_access_token, get_db
 
 
 @pytest.fixture
-def client(tmp_path):
+def test_db_session_factory(tmp_path):
     configured_test_database_url = os.environ.get("TEST_DATABASE_URL")
     if configured_test_database_url:
         database_url = configured_test_database_url
@@ -48,7 +48,40 @@ def client(tmp_path):
 
     app.dependency_overrides[get_db] = override_get_db
     try:
-        yield TestClient(app)
+        yield TestingSessionLocal
     finally:
         app.dependency_overrides.clear()
         test_engine.dispose()
+
+
+@pytest.fixture
+def test_user_factory(test_db_session_factory):
+    def create_test_user(login_identifier):
+        with test_db_session_factory() as db:
+            user = User(
+                login_identifier=login_identifier,
+                password_hash="test-only-placeholder-hash",
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            return user.id, create_access_token(user.id)
+
+    return create_test_user
+
+
+@pytest.fixture
+def client(test_db_session_factory, test_user_factory):
+    _, token = test_user_factory("primary-test-user@example.test")
+    yield TestClient(app, headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.fixture
+def anonymous_client(test_db_session_factory):
+    return TestClient(app)
+
+
+@pytest.fixture
+def second_user_client(test_db_session_factory, test_user_factory):
+    _, token = test_user_factory("second-test-user@example.test")
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})

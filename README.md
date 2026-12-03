@@ -1,213 +1,215 @@
 # KhataBridge
 
-AI-powered financial onboarding and credit readiness platform.
+**A financial onboarding API for informal micro-businesses.**
 
-## Objective
+KhataBridge helps structure basic business and transaction records so owners can better understand cash flow and prepare financial information. The current implementation is a FastAPI backend. React frontend integration is planned and is not yet complete.
 
-Convert informal micro-business financial records into
-structured financial information for credit assessment.
+## Contents
 
-## Technology Stack
+- [Project overview](#project-overview)
+- [Features and status](#features-and-status)
+- [Technology](#technology)
+- [Architecture](#architecture)
+- [Project structure](#project-structure)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [API reference](#api-reference)
+- [Database design](#database-design)
+- [Security](#security)
+- [Testing](#testing)
+- [Implementation status and roadmap](#implementation-status-and-roadmap)
+- [Contributing](#contributing)
+- [License](#license)
 
-- Frontend: React + TypeScript
-- Backend: Python + FastAPI
-- Database: PostgreSQL
+## Project overview
 
-## Development Status
+Many informal businesses keep financial information in notebooks, messages, or memory. That makes it difficult to see income and expenses clearly or prepare records for a financial provider.
 
-Phase 1: Foundations and architecture.
+KhataBridge provides backend APIs for account identity, business profiles, manual transaction recording, and basic financial summaries. The platform is designed for micro-business owners and developers building financial onboarding tools.
 
-## Local PostgreSQL Setup
+## Features and status
 
-Install the Python dependencies with `python -m pip install -r requirements-dev.txt`.
-Create a local PostgreSQL database named `khatabridge`, then set `DATABASE_URL`
-before running migrations or starting the app. Database tables are managed with
-Alembic migrations rather than created automatically by the app.
+### Implemented
 
-The expected SQLAlchemy URL format is
-`postgresql+psycopg://USER:PASSWORD@HOST:5432/DATABASE`. See `.env.example` for
-placeholders. The app also requires `JWT_SECRET_KEY` and accepts
-`ACCESS_TOKEN_EXPIRE_MINUTES` (default `30`). It does not load `.env` files
-automatically.
+- User registration and login with Argon2 password hashing and short-lived JWT bearer tokens.
+- Business profiles owned by the authenticated user.
+- Manual income and expense transactions with optional categories.
+- Transaction listing with exact category filtering and pagination.
+- Business, category, and monthly financial summaries.
+- Inclusive date filters for business and monthly summaries.
+- Transaction amounts stored as PostgreSQL NUMERIC(18,4) and calculated with Python Decimal.
+- Redis-backed shared rate limits for login and registration.
+- Liveness and PostgreSQL/Redis readiness checks.
+- Request body size limits, configurable CORS, and baseline security headers.
 
-Authentication rate limits use Redis shared across app workers. Set
-`RATE_LIMIT_STORAGE_URL` to a Redis URL before starting the app. Defaults are
-5 login attempts per identifier per 15 minutes, 30 login attempts per IP per
-15 minutes, and 5 registrations per IP per hour. These are configurable with
-`LOGIN_LIMIT_PER_IDENTIFIER`, `LOGIN_LIMIT_PER_IP`,
-`LOGIN_LIMIT_WINDOW_SECONDS`, `REGISTRATION_LIMIT_PER_IP`, and
-`REGISTRATION_LIMIT_WINDOW_SECONDS`.
+### Planned or not implemented
 
-Request bodies are limited to 1 MiB by default. Set
-`MAX_REQUEST_BODY_BYTES` to a positive byte count to change the limit. CORS is
-disabled by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of
-exact React frontend origins, such as `http://localhost:5173`. Credentials are
-disabled by default and can be enabled with `CORS_ALLOW_CREDENTIALS=true` only
-when cookie-based browser credentials are needed. Wildcard origins are rejected
-when credentials are enabled. The API permits only GET/POST requests and the
-Authorization and Content-Type request headers through CORS.
+- React frontend integration.
+- OCR or automated transaction capture.
+- AI categorization, forecasting, or credit decisions.
+- Logout and token revocation.
+- Public deployment.
 
-The API adds `X-Content-Type-Options`, `Referrer-Policy`, and `X-Frame-Options`
-headers. HSTS is intentionally not enabled in the app because local development
-uses HTTP; enable HSTS at the HTTPS production proxy or hosting layer after TLS
-is configured.
+These are not implemented features of the current backend.
 
-`GET /health/live` is a lightweight process liveness check. The existing
-`GET /health` response remains available for compatibility. `GET /health/ready`
-checks PostgreSQL and Redis and returns `503` with per-dependency status when
-either is unavailable. The process can start while a dependency is down so that
-liveness remains available; readiness remains false until both checks succeed.
+## Technology
 
-The API documents explicit Pydantic response contracts in Swagger (`/docs`).
-Registration and login are public; business creation, retrieval, transaction,
-and summary routes require a bearer access token and enforce business ownership.
-Creation endpoints return `201`; reads return `200`. Validation, authentication,
-rate-limit, not-found, and handled database failures use documented error
-responses. Transaction amounts and financial summaries are decimal strings
-with four fractional digits, for example `"125.5000"`.
+| Area | Technology | Role |
+|---|---|---|
+| API | FastAPI | Defines HTTP routes, validation, and OpenAPI documentation. |
+| Schemas | Pydantic | Validates request data and shapes responses. |
+| Database | PostgreSQL (`khatabridge`) | Stores users, businesses, and transactions. |
+| ORM | SQLAlchemy | Maps Python models to relational tables and queries. |
+| Migrations | Alembic | Applies versioned database schema changes. |
+| Financial transactions | PostgreSQL NUMERIC(18,4), Python Decimal | Stores and calculates transaction money without binary float arithmetic. |
+| Authentication | JWT, Argon2 | Signs bearer tokens and hashes passwords. |
+| Shared rate limits | Redis | Shares login and registration counters between app workers. |
+| Tests | pytest, FastAPI TestClient | Exercises API, security, persistence, and migrations. |
 
-The JWT secret must be a randomly generated value of at least 32 bytes; the
-placeholder in `.env.example` is intentionally rejected. Generate one with
-`python -c "import secrets; print(secrets.token_urlsafe(32))"`. Configure Redis
-with `redis://` for a trusted local/private network or `rediss://` when TLS is
-required. Redis must be reachable at app startup; there is no in-memory fallback.
+`Business.monthly_revenue` is an exception: it remains a SQLAlchemy Float. It is profile information and is not used in transaction summaries. See [Database design](#database-design).
 
-For secret rotation, generate a new value and update `JWT_SECRET_KEY` on every
-worker in one coordinated deployment (drain or pause requests during the
-rollout). Access tokens signed with the old key immediately stop validating
-after a worker uses the new key, so users will need to log in again. This app
-does not keep an old-key verification window or token revocation list.
+## Architecture
 
-In PowerShell, set the development URL and start the app from the project root:
+```mermaid
+flowchart LR
+    Client[API client or future React app] -->|HTTP and bearer token| API[FastAPI]
+    API --> Auth[JWT identity and ownership checks]
+    API --> ORM[SQLAlchemy]
+    Auth --> ORM
+    ORM --> DB[(PostgreSQL khatabridge)]
+    API -->|Shared rate-limit counters| Redis[(Redis)]
+    Alembic[Alembic migrations] -->|Versioned schema changes| DB
+```
+
+FastAPI handles requests and validation. Authentication identifies the caller; ownership checks restrict business records to that user. SQLAlchemy reads and writes PostgreSQL. Redis stores rate-limit counters shared by workers. Alembic manages schema changes separately from app startup.
+
+## Project structure
+
+```text
+.
+├── backend/
+│   └── app/
+│       ├── database.py       # PostgreSQL URL validation and test database safeguards
+│       ├── http_security.py  # Request size, CORS, and security headers
+│       ├── main.py           # FastAPI app, dependencies, and routes
+│       ├── models.py         # SQLAlchemy User, Business, Transaction models
+│       └── schemas.py        # Public response schemas and serialization
+├── migrations/
+│   ├── env.py                # Alembic configuration
+│   └── versions/             # Versioned schema migrations
+├── tests/                    # API, security, database, and migration tests
+├── .env.example              # Placeholder configuration; not loaded automatically
+├── alembic.ini               # Alembic settings
+└── requirements-dev.txt      # Runtime and development/test dependencies
+```
+
+## Getting started
+
+The application uses PostgreSQL and Redis. SQLite is only a default test database.
+
+### Prerequisites
+
+Install Python, PostgreSQL, and Redis. Create a PostgreSQL database named `khatabridge`.
+
+### Install dependencies
+
+From the project root in Windows PowerShell:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+```
+
+### Configure services and environment
+
+The app does not load `.env` files automatically. Set configuration in the active PowerShell session or your process manager. Use your local PostgreSQL credentials in place of the placeholders; never commit real credentials.
 
 ```powershell
 $env:DATABASE_URL = "postgresql+psycopg://USER:PASSWORD@localhost:5432/khatabridge"
-$env:JWT_SECRET_KEY = "<your-generated-secret>"
-$env:ACCESS_TOKEN_EXPIRE_MINUTES = "30"
+$env:JWT_SECRET_KEY = (python -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:RATE_LIMIT_STORAGE_URL = "redis://localhost:6379/1"
+```
+
+The secret command creates a random JWT signing key. Redis must be reachable; rate limits do not fall back to in-memory storage.
+
+### Apply migrations and start the API
+
+```powershell
 alembic upgrade head
 python -m uvicorn backend.app.main:app --reload
 ```
 
-Generate `JWT_SECRET_KEY` locally with
-`python -c "import secrets; print(secrets.token_urlsafe(32))"`. Never commit or
-log the generated value.
+Open Swagger at `http://127.0.0.1:8000/docs`. The application does not create or alter tables at startup; Alembic manages schema changes.
 
-For a database that already has the current KhataBridge tables, back it up and
-confirm it matches the baseline schema (including `transactions.category`).
-Then record that existing schema and apply the ownership migration:
+For an existing database, first back it up and verify its schema against the migration baseline before stamping or upgrading. Do not stamp an unknown schema. See the migration history and existing setup notes before adopting an existing database.
 
-```powershell
-alembic stamp 20261203_0001
-alembic upgrade head
+## Configuration
+
+`.env.example` contains placeholders only and is not automatically loaded.
+
+| Variable | Required | Purpose and example |
+|---|---:|---|
+| `DATABASE_URL` | Yes | PostgreSQL application URL, e.g. `postgresql+psycopg://USER:PASSWORD@HOST:5432/khatabridge`. The application accepts PostgreSQL with psycopg and the `khatabridge` database. |
+| `JWT_SECRET_KEY` | Yes | Random signing secret of at least 32 bytes. Generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Access token lifetime; default `30`. |
+| `RATE_LIMIT_STORAGE_URL` | Yes | Redis URL, e.g. `redis://localhost:6379/1` or a TLS `rediss://` URL. |
+| `LOGIN_LIMIT_PER_IDENTIFIER` | No | Login attempts per identifier and window; default `5`. |
+| `LOGIN_LIMIT_PER_IP` | No | Login attempts per IP and window; default `30`. |
+| `LOGIN_LIMIT_WINDOW_SECONDS` | No | Login rate-limit window; default `900`. |
+| `REGISTRATION_LIMIT_PER_IP` | No | Registration attempts per IP and window; default `5`. |
+| `REGISTRATION_LIMIT_WINDOW_SECONDS` | No | Registration window; default `3600`. |
+| `MAX_REQUEST_BODY_BYTES` | No | Maximum request body bytes; default `1048576` (1 MiB). |
+| `CORS_ALLOWED_ORIGINS` | No | Comma-separated exact origins. Empty disables CORS. |
+| `CORS_ALLOW_CREDENTIALS` | No | CORS credentials toggle; default `false`. Wildcard origins cannot be combined with credentials. |
+| `TEST_DATABASE_URL` | No | Dedicated PostgreSQL test URL. If omitted, tests use temporary SQLite databases. |
+
+When configuring PostgreSQL tests, keep `DATABASE_URL` set to the application database and point `TEST_DATABASE_URL` at a dedicated database with `test` in its name. Test fixtures verify actual server-reported identities and refuse destructive setup if the test database is the application database or its identity cannot be verified.
+
+## API reference
+
+All routes are rooted at `/`. Registration and login are public. Business creation and business-specific routes require `Authorization: Bearer <access_token>`. Business ownership is checked before profile or transaction data is accessed. Unknown and non-owned business IDs return the same 404 response.
+
+### General and health
+
+| Method and path | Auth | Description | Success |
+|---|---|---|---|
+| `GET /` | Public | Welcome message. | `200` `{"message":"Welcome to KhataBridge"}` |
+| `GET /health` | Public | Compatibility health response. | `200` `{"status":"healthy"}` |
+| `GET /health/live` | Public | Process liveness; does not contact dependencies. | `200` `{"status":"alive"}` |
+| `GET /health/ready` | Public | Checks PostgreSQL with `SELECT 1` and Redis with `PING`. | `200` when both are available; otherwise `503` with dependency states. |
+
+### Authentication
+
+Registration and login accept `login_identifier` (trimmed, 1–255 characters) and `password` (12–128 characters, not whitespace-only). Passwords are hashed; the hash is never returned.
+
+```http
+POST /auth/register
+Content-Type: application/json
 ```
-
-The ownership migration creates `users` and adds a nullable `businesses.owner_id`.
-It leaves existing businesses and transactions intact and leaves every existing
-business unassigned. After a rightful user account has been created, assign each
-business explicitly in PostgreSQL, for example:
-
-```sql
-UPDATE businesses SET owner_id = 12 WHERE id = 34;
-```
-
-Tests use a temporary SQLite database by default and do not connect to
-`DATABASE_URL`. To run them against a dedicated PostgreSQL test database, set
-`TEST_DATABASE_URL` to a separate database whose name clearly includes `test`,
-such as `khatabridge_test`. Keep `DATABASE_URL` set to the application database:
-the test fixture checks the server-reported identities of both connections and
-refuses to reset tables if the test database is the application database or if
-either identity cannot be verified. It then clears only the dedicated test
-database before each test.
-
-```powershell
-python -m pytest
-```
-
-Transaction amounts use PostgreSQL `NUMERIC(18, 4)`: up to 14 integer digits
-and 4 fractional digits. API amounts are returned as decimal strings. The new
-Alembic revision converts existing floating-point amounts by casting to
-`NUMERIC` and rounding to 4 fractional digits; this preserves transaction rows
-but may round legacy values. Back up the database, inspect the data, then apply
-the migration manually with `alembic upgrade head`. Downgrading converts values
-back to floating point and cannot restore precision discarded by the upgrade.
-
-## Transaction List Pagination
-
-`GET /businesses/{business_id}/transactions` returns paginated results. The
-`page` parameter is one-based and defaults to `1`; `page_size` defaults to `20`
-and accepts values from `1` through `100`. Category filtering is applied before
-the count and page are calculated. Results remain ordered by transaction date
-descending, then ID descending for deterministic ties. Business ownership is
-checked before listing any page.
-
-The response previously used a `{ "transactions": [...] }` wrapper. It now uses
-this paginated shape, which is a response-contract change:
 
 ```json
-{
-  "items": [
-    {
-      "id": 42,
-      "business_id": 7,
-      "transaction_date": "2026-12-01",
-      "description": "Daily sale",
-      "amount": "125.5000",
-      "transaction_type": "income",
-      "category": "Sales",
-      "created_at": "2026-12-01T10:00:00"
-    }
-  ],
-  "page": 1,
-  "page_size": 20,
-  "total_items": 1,
-  "total_pages": 1,
-  "has_next": false,
-  "has_previous": false
-}
+{"login_identifier":"owner@example.test","password":"a-long-example-password"}
 ```
 
-For example, request the second page of 10 matching transactions with
-`GET /businesses/7/transactions?category=Sales&page=2&page_size=10`. Category
-and monthly summary endpoints remain aggregate reports and retain their current
-response structures; they are not paginated.
+Success `201`: `{"id":1,"login_identifier":"owner@example.test"}`. Errors: `409` duplicate identifier, `413` oversized body, `422` validation, `429` rate limit (includes `Retry-After`), and generic `500` database failure.
 
-## API Reference
+```http
+POST /auth/login
+Content-Type: application/json
+```
 
-The interactive OpenAPI UI is available at `/docs`. Registration and login are
-public. All business creation and business-ID routes require
-`Authorization: Bearer <access_token>`. A valid token identifies the user;
-business-ID routes return the same `404 Business not found` response for an
-unknown business and a business owned by someone else. JSON validation errors
-use FastAPI's `422` response format. Request bodies are limited to 1 MiB by
-default (`413` if exceeded).
+Use the same JSON fields. Success `200` response shape: `{"access_token":"<signed-token>","token_type":"bearer","expires_in":1800}`. Errors: `401` invalid credentials, `422` validation, `429` rate limit with `Retry-After`.
 
-| Method and path | Authentication | Request | Success | Documented errors |
-|---|---|---|---|---|
-| `GET /` | Public | None | `200` `{"message":"Welcome to KhataBridge"}` | None declared |
-| `GET /health` | Public | None | `200` `{"status":"healthy"}` | None declared |
-| `GET /health/live` | Public | None | `200` `{"status":"alive"}` | None declared |
-| `GET /health/ready` | Public | None | `200` readiness and dependency statuses | `503` dependency unavailable |
-| `POST /auth/register` | Public | `login_identifier`, `password` | `201` user ID and login identifier | `409`, `413`, `422`, `429`, `500` |
-| `POST /auth/login` | Public | `login_identifier`, `password` | `200` bearer token and expiry | `401`, `422`, `429` |
-| `POST /businesses` | Bearer | Business profile JSON | `201` message and saved business | `401`, `413`, `422`, `500` |
-| `GET /businesses/{business_id}` | Bearer; owner only | Path business ID | `200` business profile | `401`, `404` |
-| `POST /businesses/{business_id}/transactions` | Bearer; owner only | Transaction JSON | `201` saved transaction | `401`, `404`, `413`, `422`, `500` |
-| `GET /businesses/{business_id}/transactions` | Bearer; owner only | `page`, `page_size`, optional `category` | `200` paginated transactions | `401`, `404`, `422` |
-| `GET /businesses/{business_id}/summary` | Bearer; owner only | Optional `start_date`, `end_date` | `200` income, expenses, net flow, count | `401`, `404`, `422`, `500` |
-| `GET /businesses/{business_id}/category-summary` | Bearer; owner only | None | `200` category totals | `401`, `404`, `500` |
-| `GET /businesses/{business_id}/monthly-summary` | Bearer; owner only | Optional `start_date`, `end_date` | `200` monthly totals | `401`, `404`, `422`, `500` |
+Send the returned token with protected requests:
 
-Registration and login accept the same credential fields. `login_identifier`
-is trimmed and must contain 1–255 characters. `password` must contain 12–128
-characters and cannot consist only of whitespace. Duplicate registration
-returns `409`; failed login returns `401` without distinguishing unknown
-accounts from incorrect passwords. Login and registration may return `429`
-with `Retry-After` when their Redis-backed limits are exceeded.
+```http
+Authorization: Bearer <access_token>
+```
 
-Business creation accepts `business_name`, `owner_name`, `business_type`, and
-`monthly_revenue`. The three names must be non-empty after trimming;
-`monthly_revenue` must be nonnegative. Ownership is assigned from the bearer
-identity and is not accepted from the request.
+### Business management
+
+Create a business with `business_name`, `owner_name`, `business_type`, and nonnegative `monthly_revenue`. The three names are trimmed and cannot be empty. Ownership is set by the server, not by a request field.
 
 ```http
 POST /businesses
@@ -216,31 +218,22 @@ Content-Type: application/json
 ```
 
 ```json
-{
-  "business_name": "Corner Shop",
-  "owner_name": "Asha",
-  "business_type": "Retail",
-  "monthly_revenue": 12000
-}
+{"business_name":"Corner Shop","owner_name":"Asha","business_type":"Retail","monthly_revenue":12000}
 ```
+
+Success `201`:
 
 ```json
-{
-  "message": "Business profile received",
-  "business": {
-    "id": 7,
-    "business_name": "Corner Shop",
-    "owner_name": "Asha",
-    "business_type": "Retail",
-    "monthly_revenue": "12000.0000"
-  }
-}
+{"message":"Business profile received","business":{"id":7,"business_name":"Corner Shop","owner_name":"Asha","business_type":"Retail","monthly_revenue":"12000.0000"}}
 ```
 
-Transaction creation accepts an ISO date, nonblank description, positive
-finite amount with at most four fractional digits, `transaction_type` equal to
-`income` or `expense`, and optional category (string or null; blank strings are
-rejected). Amounts accept JSON numbers or decimal strings. For example:
+Errors: `401`, `413`, `422`, `500`.
+
+Read an owned profile with `GET /businesses/{business_id}`. Success `200` is `{"business":{"id":7,"business_name":"Corner Shop","owner_name":"Asha","business_type":"Retail","monthly_revenue":"12000.0000"}}`. Errors: `401` missing/invalid token, `404` absent or non-owned business.
+
+### Transactions
+
+Create a transaction for an owned business:
 
 ```http
 POST /businesses/7/transactions
@@ -249,54 +242,138 @@ Content-Type: application/json
 ```
 
 ```json
-{
-  "transaction_date": "2026-12-01",
-  "description": "Daily sale",
-  "amount": "125.5000",
-  "transaction_type": "income",
-  "category": "Sales"
-}
+{"transaction_date":"2026-12-01","description":"Daily sale","amount":"125.5000","transaction_type":"income","category":"Sales"}
 ```
 
-The `201` response wraps the saved record in `transaction`, with `id`,
-`business_id`, `transaction_date`, `description`, `amount`,
-`transaction_type`, `category`, and `created_at`. Monetary transaction and
-summary values are strings formatted to four fractional digits (for example,
-`"125.5000"`).
+The date must be valid; description cannot be blank; amount must be positive and finite with at most four fractional digits; type must be `income` or `expense`. Category is optional and nullable; a provided blank string is rejected. Amount accepts a JSON number or decimal string.
 
-For summary requests, `start_date` and `end_date` use `YYYY-MM-DD`; either may
-be supplied alone, and both bounds are inclusive. A start date after the end
-date returns `422`. A period with no transactions returns zero totals and a
-zero count. Monthly summary groups transactions by calendar month oldest first;
-category summary labels null categories `Uncategorized`.
+Success `201` wraps `transaction`, containing `id`, `business_id`, `transaction_date`, `description`, `amount`, `transaction_type`, `category`, and `created_at`. Errors: `401`, `404`, `413`, `422`, and generic database `500`.
+
+List transactions with `GET /businesses/{business_id}/transactions`. Optional query parameters:
+
+- `category`: exact match after trimming the query value.
+- `page`: one-based, default `1`, minimum `1`.
+- `page_size`: default `20`, range `1`–`100`.
+
+Results are ordered by transaction date descending, then ID descending. Category filtering occurs before counting and pagination. Example:
 
 ```http
 GET /businesses/7/transactions?category=Sales&page=2&page_size=10
 Authorization: Bearer <access_token>
 ```
 
-Pagination uses one-based `page` (default `1`) and `page_size` (default `20`,
-maximum `100`). Category matching is exact after trimming the query value and
-is applied before counting and paging. The response fields are `items`,
-`page`, `page_size`, `total_items`, `total_pages`, `has_next`, and
-`has_previous`.
+Response shape:
 
-`GET /health` remains a compatibility response. `/health/live` checks only
-that the process is running and does not query dependencies. `/health/ready`
-checks PostgreSQL with `SELECT 1` and Redis with `PING`; it returns `200` only
-when both are available, otherwise `503` with `status: "not_ready"` and each
-dependency marked `available` or `unavailable`. These health routes are public.
+```json
+{"items":[],"page":2,"page_size":10,"total_items":0,"total_pages":0,"has_next":false,"has_previous":true}
+```
 
-### Business monthly revenue precision
+Other response fields per item are the transaction fields listed above. Errors: `401`, `404`, `422`.
 
-`Business.monthly_revenue` is currently stored as SQLAlchemy `Float` and
-accepted by the profile request as a nonnegative number. The public response
-serializes it as a four-decimal string. It is profile data and is not used in
-transaction summary calculations, which aggregate transaction rows stored as
-PostgreSQL `NUMERIC(18,4)`. Float storage can introduce binary rounding before
-response formatting; formatting to four places cannot recover precision lost
-at storage time. A future separate migration should move this field to an
-agreed `NUMERIC(p,s)` after deciding appropriate integer capacity and decimal
-scale. The migration must define how legacy floats are rounded to that scale;
-existing values may change at the chosen rounding boundary. No model or
-database change is made by this API contract audit.
+### Financial summaries
+
+Summary routes require an owned business. `start_date` and `end_date` are optional `YYYY-MM-DD` values, inclusive, and either can be supplied alone. A start after end returns `422`.
+
+- `GET /businesses/{business_id}/summary` returns `total_income`, `total_expenses`, `net_cash_flow`, and `transaction_count`. Empty periods return zero totals and count.
+- `GET /businesses/{business_id}/category-summary` returns `category_summaries`, each with `category`, income, expenses, net cash flow, and count. Null category is labeled `Uncategorized`.
+- `GET /businesses/{business_id}/monthly-summary` returns `monthly_summaries`, grouped by calendar month in chronological order, with month, totals, net flow, and count. It accepts the same date filters.
+
+Example empty business summary: `{"total_income":"0.0000","total_expenses":"0.0000","net_cash_flow":"0.0000","transaction_count":0}`. Monetary totals are strings with exactly four fractional digits. Summary errors: `401`, `404`, `500`; date errors also return `422` on date-filtered endpoints.
+
+### Monetary precision
+
+Transaction amounts are stored in PostgreSQL `NUMERIC(18,4)` and calculations use Python `Decimal`. API transaction and summary monetary values are strings such as `"0.3000"`. `Business.monthly_revenue` remains a Float field and has different precision characteristics; see [Database design](#database-design).
+
+## Database design
+
+Application records are stored in PostgreSQL database `khatabridge`. SQLAlchemy models have these relationships:
+
+```mermaid
+erDiagram
+    USER ||--o{ BUSINESS : owns
+    BUSINESS ||--o{ TRANSACTION : records
+
+    USER {
+        integer id PK
+        string login_identifier UK
+        string password_hash
+    }
+    BUSINESS {
+        integer id PK
+        integer owner_id FK "nullable for legacy rows"
+        string business_name
+        string owner_name
+        string business_type
+        float monthly_revenue
+    }
+    TRANSACTION {
+        integer id PK
+        integer business_id FK
+        date transaction_date
+        string description
+        numeric_18_4 amount
+        string transaction_type
+        string category "nullable"
+        datetime created_at
+    }
+```
+
+`Business.owner_id` is nullable so existing businesses can remain unassigned until explicitly associated with their rightful user. Transactions reference their business. Transaction money uses `NUMERIC(18,4)` (14 integer digits and 4 decimal places). `monthly_revenue` is profile information, is stored as Float, and is not used by transaction summaries. Float storage can introduce binary rounding. A future separate migration should choose a suitable NUMERIC precision and scale and define how existing values are rounded; changing stored values may be necessary at that boundary.
+
+## Security
+
+- **Password storage:** Argon2 hashes passwords; plaintext and hashes are not returned by account endpoints.
+- **Bearer authentication:** JWT access tokens use HS256 and a configured expiry. Logout and token revocation are not implemented.
+- **Ownership:** every business-specific route checks the authenticated user's ID together with the requested business ID.
+- **Rate limiting:** Redis shares login limits by identifier and IP and registration limits by IP across workers. Rejected requests return `429` and `Retry-After`.
+- **Request size:** body limit defaults to 1 MiB and is configurable.
+- **CORS:** disabled by default; exact origins are configurable. Wildcard origin with credentials is rejected.
+- **Security headers:** `X-Content-Type-Options`, `Referrer-Policy`, and `X-Frame-Options` are set. HSTS is not enabled in the app; configure it at the HTTPS edge after TLS is deployed.
+- **Database safety:** application URLs must target PostgreSQL `khatabridge`. Alembic manages schema changes. PostgreSQL test fixtures verify identity before destructive cleanup.
+- **Health checks:** readiness tests PostgreSQL and Redis without returning connection details; liveness avoids dependency checks.
+
+This repository does not claim that production hosting, TLS termination, or deployment operations are complete.
+
+## Testing
+
+Run the test suite from the project root:
+
+```powershell
+python -m pytest -q
+```
+
+Tests cover request validation, authentication and ownership, rate limiting, HTTP security, response schemas, health checks, database safeguards, Decimal calculations, and migrations.
+
+By default, fixtures create temporary SQLite databases and override the app database dependency; they do not connect to the PostgreSQL application database. PostgreSQL testing is supported through a dedicated `TEST_DATABASE_URL`. The fixture checks connected database identities and refuses table cleanup when the test database is the application database or identity cannot be verified.
+
+## Implementation status and roadmap
+
+### Implemented
+
+- FastAPI backend and PostgreSQL persistence managed by Alembic.
+- User authentication and business ownership enforcement.
+- Business profiles, manual transactions, category filtering, and pagination.
+- Business, category, and monthly financial summaries.
+- Shared Redis rate limiting and HTTP security controls.
+
+### Planned
+
+1. Complete React frontend integration.
+2. Decide whether to migrate `monthly_revenue` to a fixed-precision NUMERIC column in a separate phase.
+3. Scope additional onboarding features independently; OCR and AI workflows are not currently available.
+
+No delivery dates are promised.
+
+## Contributing
+
+1. Fork the repository and create a focused branch.
+2. Configure local PostgreSQL and Redis and install dependencies using [Getting started](#getting-started).
+3. Make a focused change and add or update tests.
+4. Run `python -m pytest -q` and `git diff --check`.
+5. Open a pull request describing the change and the checks performed.
+
+Do not commit credentials, local database files, dumps, or generated caches.
+
+## License
+
+No license file or license declaration was found in the repository during this update. Licensing has not yet been specified.

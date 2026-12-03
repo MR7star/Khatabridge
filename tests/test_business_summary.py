@@ -8,7 +8,7 @@ def create_business(client):
             "monthly_revenue": 12000,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
     return response.json()["business"]["id"]
 
 
@@ -24,7 +24,7 @@ def add_transaction(
             "transaction_type": transaction_type,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
 
 
 def test_summary_calculates_total_income_and_transaction_count(client):
@@ -36,7 +36,7 @@ def test_summary_calculates_total_income_and_transaction_count(client):
     response = client.get(f"/businesses/{business_id}/summary")
 
     assert response.status_code == 200
-    assert response.json()["total_income"] == "0.3"
+    assert response.json()["total_income"] == "0.3000"
     assert response.json()["transaction_count"] == 3
 
 
@@ -48,7 +48,7 @@ def test_summary_calculates_total_expenses_without_float_rounding(client):
     response = client.get(f"/businesses/{business_id}/summary")
 
     assert response.status_code == 200
-    assert response.json()["total_expenses"] == "0.3"
+    assert response.json()["total_expenses"] == "0.3000"
 
 
 def test_summary_calculates_net_cash_flow(client):
@@ -59,7 +59,7 @@ def test_summary_calculates_net_cash_flow(client):
     response = client.get(f"/businesses/{business_id}/summary")
 
     assert response.status_code == 200
-    assert response.json()["net_cash_flow"] == "10.0"
+    assert response.json()["net_cash_flow"] == "10.0000"
 
 
 def test_summary_returns_zero_values_for_business_without_transactions(client):
@@ -69,9 +69,9 @@ def test_summary_returns_zero_values_for_business_without_transactions(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "total_income": "0",
-        "total_expenses": "0",
-        "net_cash_flow": "0",
+        "total_income": "0.0000",
+        "total_expenses": "0.0000",
+        "net_cash_flow": "0.0000",
         "transaction_count": 0,
     }
 
@@ -97,9 +97,9 @@ def test_summary_applies_start_date_only_inclusively(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "total_income": "10.0",
-        "total_expenses": "3.0",
-        "net_cash_flow": "7.0",
+        "total_income": "10.0000",
+        "total_expenses": "3.0000",
+        "net_cash_flow": "7.0000",
         "transaction_count": 2,
     }
 
@@ -116,9 +116,9 @@ def test_summary_applies_end_date_only_inclusively(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "total_income": "15.0",
-        "total_expenses": "0",
-        "net_cash_flow": "15.0",
+        "total_income": "15.0000",
+        "total_expenses": "0.0000",
+        "net_cash_flow": "15.0000",
         "transaction_count": 2,
     }
 
@@ -137,9 +137,9 @@ def test_summary_applies_both_date_bounds_inclusively(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "total_income": "10.0",
-        "total_expenses": "3.0",
-        "net_cash_flow": "7.0",
+        "total_income": "10.0000",
+        "total_expenses": "3.0000",
+        "net_cash_flow": "7.0000",
         "transaction_count": 2,
     }
 
@@ -168,8 +168,8 @@ def test_summary_returns_zero_for_empty_date_period(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "total_income": "0",
-        "total_expenses": "0",
-        "net_cash_flow": "0",
+        "total_income": "0.0000",
+        "total_expenses": "0.0000",
+        "net_cash_flow": "0.0000",
         "transaction_count": 0,
     }

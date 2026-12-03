@@ -8,7 +8,7 @@ def create_business(client):
             "monthly_revenue": 12000,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
     return response.json()["business"]["id"]
 
 
@@ -23,7 +23,7 @@ def add_transaction(client, business_id, amount, transaction_type, category=None
             "category": category,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
 
 
 def test_category_summary_groups_income_expenses_and_uncategorized(client):
@@ -42,23 +42,23 @@ def test_category_summary_groups_income_expenses_and_uncategorized(client):
         "category_summaries": [
             {
                 "category": "Sales",
-                "total_income": "100.0",
-                "total_expenses": "0",
-                "net_cash_flow": "100.0",
+        "total_income": "100.0000",
+        "total_expenses": "0.0000",
+        "net_cash_flow": "100.0000",
                 "transaction_count": 1,
             },
             {
                 "category": "Supplies",
-                "total_income": "0",
-                "total_expenses": "30.0",
-                "net_cash_flow": "-30.0",
+        "total_income": "0.0000",
+        "total_expenses": "30.0000",
+        "net_cash_flow": "-30.0000",
                 "transaction_count": 2,
             },
             {
                 "category": "Uncategorized",
-                "total_income": "0.3",
-                "total_expenses": "0.05",
-                "net_cash_flow": "0.25",
+        "total_income": "0.3000",
+        "total_expenses": "0.0500",
+        "net_cash_flow": "0.2500",
                 "transaction_count": 3,
             },
         ]

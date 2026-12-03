@@ -6,15 +6,18 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from backend.app.database import validate_test_database_url
 
 # Keep application imports during tests away from the development database.
 # The fixture itself uses TEST_DATABASE_URL, or a per-test temporary SQLite DB.
 development_database_url = os.environ.get("DATABASE_URL")
 test_database_url = os.environ.get("TEST_DATABASE_URL")
-if test_database_url and test_database_url == development_database_url:
-    raise RuntimeError("TEST_DATABASE_URL must be separate from DATABASE_URL")
-
-os.environ["DATABASE_URL"] = test_database_url or "sqlite://"
+# App imports validate their application URL, but API tests always override the
+# database dependency with the isolated test engine below. Never point the app's
+# module-level engine at a developer or configured test database during import.
+os.environ["DATABASE_URL"] = (
+    "postgresql+psycopg://test-user@127.0.0.1:5432/khatabridge"
+)
 os.environ["JWT_SECRET_KEY"] = "test-only-secret-never-use-outside-tests"
 os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
 os.environ["RATE_LIMIT_STORAGE_URL"] = "redis://localhost:6379/15"
@@ -58,7 +61,9 @@ def test_rate_limit_store():
 def test_db_session_factory(tmp_path, test_rate_limit_store):
     configured_test_database_url = os.environ.get("TEST_DATABASE_URL")
     if configured_test_database_url:
-        database_url = configured_test_database_url
+        database_url = validate_test_database_url(
+            development_database_url, configured_test_database_url
+        )
     else:
         database_path = tmp_path / "test_businesses.db"
         database_url = f"sqlite:///{database_path}"

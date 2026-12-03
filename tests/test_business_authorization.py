@@ -9,7 +9,7 @@ def create_business(client):
         "monthly_revenue": 12000,
     }
     response = client.post("/businesses", json=profile)
-    assert response.status_code == 200
+    assert response.status_code == 201
     return response.json()["business"]["id"]
 
 
@@ -27,7 +27,7 @@ def test_owner_can_access_every_business_route(client):
     created = client.post(
         f"/businesses/{business_id}/transactions", json=transaction_payload()
     )
-    assert created.status_code == 200
+    assert created.status_code == 201
 
     responses = [
         client.get(f"/businesses/{business_id}"),
@@ -77,6 +77,22 @@ def test_root_and_health_remain_public(anonymous_client):
     assert anonymous_client.get("/health").status_code == 200
 
 
+def test_pagination_parameters_do_not_bypass_business_ownership(
+    client, second_user_client, anonymous_client
+):
+    business_id = create_business(client)
+    path = f"/businesses/{business_id}/transactions?page=100&page_size=1"
+
+    anonymous = anonymous_client.get(path)
+    cross_user = second_user_client.get(path)
+    nonexistent = client.get("/businesses/999999/transactions?page=100&page_size=1")
+
+    assert anonymous.status_code == 401
+    assert cross_user.status_code == 404
+    assert nonexistent.status_code == 404
+    assert cross_user.json() == nonexistent.json() == {"detail": "Business not found"}
+
+
 @pytest.mark.parametrize(
     "method,path_suffix",
     [
@@ -95,7 +111,7 @@ def test_other_users_receive_same_404_for_business_data(
     created_transaction = client.post(
         f"/businesses/{business_id}/transactions", json=transaction_payload()
     )
-    assert created_transaction.status_code == 200
+    assert created_transaction.status_code == 201
 
     path = f"/businesses/{business_id}{path_suffix}"
     if method == "post":

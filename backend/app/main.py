@@ -10,31 +10,56 @@ from urllib.parse import urlsplit
 
 import jwt
 import redis
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi import Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import InvalidTokenError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pwdlib import PasswordHash
 from sqlalchemy import (
-    CheckConstraint,
-    Date,
-    DateTime,
-    Float,
-    ForeignKey,
-    Integer,
-    String,
-    UniqueConstraint,
     create_engine,
-    func,
+    text,
 )
-from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, relationship, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from backend.app.database import validate_application_database_url
+from backend.app.http_security import (
+    MAX_REQUEST_BODY_BYTES_ENV,
+    RequestBodyLimitMiddleware,
+    SecurityHeadersMiddleware,
+    configure_cors,
+    parse_cors_configuration,
+    validate_max_request_body_bytes,
+)
+from backend.app.models import Base, Business, Transaction, User
+from backend.app.schemas import (
+    BusinessCreateResponse,
+    BusinessReadResponse,
+    BusinessSummaryResponse,
+    CategorySummaryResponse,
+    ErrorResponse,
+    HealthResponse,
+    LoginTokenResponse,
+    MessageResponse,
+    MonthlySummaryResponse,
+    PaginatedResponse,
+    ReadinessResponse,
+    TransactionCreateResponse,
+    TransactionResponse,
+    UserRegistrationResponse,
+)
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL must be set to a PostgreSQL connection URL")
+
+DATABASE_URL = validate_application_database_url(os.environ.get("DATABASE_URL"))
+MAX_REQUEST_BODY_BYTES = validate_max_request_body_bytes(
+    os.environ.get(MAX_REQUEST_BODY_BYTES_ENV)
+)
+CORS_ALLOWED_ORIGINS, CORS_ALLOW_CREDENTIALS = parse_cors_configuration(
+    os.environ.get("CORS_ALLOWED_ORIGINS"),
+    os.environ.get("CORS_ALLOW_CREDENTIALS"),
+)
 
 def validate_jwt_secret(value: str | None) -> str:
     secret = value.strip() if value else ""
@@ -116,67 +141,21 @@ rate_limit_redis = redis.Redis.from_url(
 @asynccontextmanager
 async def lifespan(_app):
     try:
-        rate_limit_redis.ping()
-    except redis.RedisError:
-        raise RuntimeError("Unable to connect to configured rate-limit Redis storage") from None
-    yield
+        yield
+    finally:
+        try:
+            rate_limit_redis.close()
+        finally:
+            engine.dispose()
 
 
 app = FastAPI(title="KhataBridge API", lifespan=lifespan)
+app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+configure_cors(app, CORS_ALLOWED_ORIGINS, CORS_ALLOW_CREDENTIALS)
+app.add_middleware(SecurityHeadersMiddleware)
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine)
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class User(Base):
-    __tablename__ = "users"
-    __table_args__ = (
-        UniqueConstraint("login_identifier", name="uq_users_login_identifier"),
-    )
-
-    id = mapped_column(Integer, primary_key=True, index=True)
-    login_identifier = mapped_column(String(255), nullable=False)
-    password_hash = mapped_column(String(255), nullable=False)
-    businesses = relationship("Business", back_populates="owner")
-
-
-class Business(Base):
-    __tablename__ = "businesses"
-
-    id = mapped_column(Integer, primary_key=True, index=True)
-    business_name = mapped_column(String, nullable=False)
-    owner_name = mapped_column(String, nullable=False)
-    business_type = mapped_column(String, nullable=False)
-    monthly_revenue = mapped_column(Float, nullable=False)
-    owner_id = mapped_column(
-        ForeignKey("users.id", name="fk_businesses_owner_id_users"),
-        nullable=True,
-        index=True,
-    )
-    owner = relationship("User", back_populates="businesses")
-
-
-class Transaction(Base):
-    __tablename__ = "transactions"
-    __table_args__ = (
-        CheckConstraint(
-            "transaction_type IN ('income', 'expense')",
-            name="ck_transactions_transaction_type",
-        ),
-    )
-
-    id = mapped_column(Integer, primary_key=True, index=True)
-    business_id = mapped_column(ForeignKey("businesses.id"), nullable=False, index=True)
-    transaction_date = mapped_column(Date, nullable=False)
-    description = mapped_column(String, nullable=False)
-    amount = mapped_column(Float, nullable=False)
-    transaction_type = mapped_column(String, nullable=False)
-    category = mapped_column(String, nullable=True)
-    created_at = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 def get_db():
@@ -228,6 +207,23 @@ def client_ip(request: Request) -> str:
     return request.client.host
 
 
+def error_response(description: str):
+    return {"model": ErrorResponse, "description": description}
+
+
+def rate_limit_response(description: str):
+    return {
+        "model": ErrorResponse,
+        "description": description,
+        "headers": {
+            "Retry-After": {
+                "description": "Seconds until another request may be attempted.",
+                "schema": {"type": "integer", "minimum": 1},
+            }
+        },
+    }
+
+
 class BusinessProfile(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
@@ -242,7 +238,16 @@ class TransactionCreate(BaseModel):
 
     transaction_date: date
     description: str = Field(min_length=1)
-    amount: float = Field(gt=0)
+    amount: Decimal = Field(
+        gt=Decimal("0"),
+        max_digits=18,
+        decimal_places=4,
+        allow_inf_nan=False,
+        description=(
+            "Positive finite monetary amount with at most 14 integer digits "
+            "and 4 fractional digits. JSON numbers and decimal strings are accepted."
+        ),
+    )
     transaction_type: Literal["income", "expense"]
     category: str | None = Field(default=None, min_length=1)
 
@@ -292,17 +297,87 @@ def commit_or_internal_error(db: Session, refresh=None):
         ) from None
 
 
-@app.get("/")
+@app.get(
+    "/",
+    response_model=MessageResponse,
+    summary="Welcome",
+    description="Returns the KhataBridge API welcome message.",
+    status_code=status.HTTP_200_OK,
+)
 def root():
     return {"message": "Welcome to KhataBridge"}
 
 
-@app.get("/health")
+@app.get(
+    "/health",
+    response_model=HealthResponse,
+    summary="Legacy health status",
+    description="Compatibility health response; use /health/live and /health/ready for probes.",
+    status_code=status.HTTP_200_OK,
+)
 def health_check():
     return {"status": "healthy"}
 
 
-@app.post("/auth/register", status_code=status.HTTP_201_CREATED)
+@app.get(
+    "/health/live",
+    response_model=HealthResponse,
+    summary="Liveness check",
+    description="Confirms the API process is running without checking dependencies.",
+    status_code=status.HTTP_200_OK,
+)
+def health_live():
+    return {"status": "alive"}
+
+
+@app.get(
+    "/health/ready",
+    response_model=ReadinessResponse,
+    summary="Readiness check",
+    description="Checks PostgreSQL and Redis and reports each dependency without exposing connection details.",
+    status_code=status.HTTP_200_OK,
+    responses={
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "model": ReadinessResponse,
+            "description": "One or more required dependencies are unavailable.",
+        }
+    },
+)
+def health_ready():
+    dependencies = {"postgresql": "available", "redis": "available"}
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1")).scalar_one()
+    except Exception:
+        dependencies["postgresql"] = "unavailable"
+
+    try:
+        rate_limit_redis.ping()
+    except Exception:
+        dependencies["redis"] = "unavailable"
+
+    if all(value == "available" for value in dependencies.values()):
+        return {"status": "ready", "dependencies": dependencies}
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"status": "not_ready", "dependencies": dependencies},
+    )
+
+
+@app.post(
+    "/auth/register",
+    response_model=UserRegistrationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a user",
+    description="Creates a user account using an Argon2 password hash; the password and hash are never returned.",
+    responses={
+        status.HTTP_409_CONFLICT: error_response("The login identifier is already registered."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The request body failed validation."),
+        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response("The registration rate limit was exceeded."),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+    },
+)
 def register(
     credentials: AuthCredentials,
     request: Request,
@@ -354,7 +429,18 @@ def register(
     return {"id": user.id, "login_identifier": user.login_identifier}
 
 
-@app.post("/auth/login")
+@app.post(
+    "/auth/login",
+    response_model=LoginTokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Log in",
+    description="Verifies credentials and returns a short-lived bearer access token.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("Credentials are invalid."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The request body failed validation."),
+        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response("The login rate limit was exceeded."),
+    },
+)
 def login(
     credentials: AuthCredentials,
     request: Request,
@@ -447,11 +533,25 @@ def get_owned_business(
         .first()
     )
     if business is None:
-        raise HTTPException(status_code=404, detail="Business not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Business not found"
+        )
     return business
 
 
-@app.post("/businesses")
+@app.post(
+    "/businesses",
+    response_model=BusinessCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a business profile",
+    description="Creates a business owned by the authenticated user. Ownership fields are assigned by the server.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The profile failed validation."),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+    },
+)
 def create_business(
     profile: BusinessProfile,
     current_user: User = Depends(get_current_user),
@@ -460,15 +560,38 @@ def create_business(
     business = Business(**profile.model_dump(), owner_id=current_user.id)
     db.add(business)
     commit_or_internal_error(db, business)
-    return {"message": "Business profile received", "business": business_to_dict(business)}
+    return {"message": "Business profile received", "business": business}
 
 
-@app.get("/businesses/{business_id}")
+@app.get(
+    "/businesses/{business_id}",
+    response_model=BusinessReadResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get a business profile",
+    description="Returns a business profile only when it belongs to the authenticated user.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+    },
+)
 def get_business(business: Business = Depends(get_owned_business)):
-    return {"business": business_to_dict(business)}
+    return {"business": business}
 
 
-@app.post("/businesses/{business_id}/transactions")
+@app.post(
+    "/businesses/{business_id}/transactions",
+    response_model=TransactionCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a transaction",
+    description="Creates an income or expense transaction for a business owned by the authenticated user. Amounts support at most four decimal places.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The transaction failed validation."),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+    },
+)
 def create_transaction(
     business_id: int,
     transaction_data: TransactionCreate,
@@ -481,13 +604,31 @@ def create_transaction(
     )
     db.add(transaction)
     commit_or_internal_error(db, transaction)
-    return {"transaction": transaction_to_dict(transaction)}
+    return {"transaction": transaction}
 
 
-@app.get("/businesses/{business_id}/transactions")
+@app.get(
+    "/businesses/{business_id}/transactions",
+    response_model=PaginatedResponse[TransactionResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List business transactions",
+    description="Lists a page of transactions for an owned business, newest transaction date first. Category matching is exact after trimming the query value; filtering is applied before pagination.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("A query parameter failed validation."),
+    },
+)
 def list_transactions(
     business_id: int,
-    category: str | None = None,
+    page: int = Query(default=1, ge=1, description="One-based page number."),
+    page_size: int = Query(
+        default=20,
+        ge=1,
+        le=100,
+        description="Number of transactions per page (maximum 100).",
+    ),
+    category: str | None = Query(default=None, description="Optional exact category filter; surrounding whitespace is trimmed."),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
@@ -498,23 +639,50 @@ def list_transactions(
         transactions_query = transactions_query.filter(
             Transaction.category == category.strip()
         )
-    transactions = transactions_query.order_by(
-        Transaction.transaction_date.desc(), Transaction.id.desc()
-    ).all()
-    return {"transactions": [transaction_to_dict(item) for item in transactions]}
+    total_items = transactions_query.order_by(None).count()
+    total_pages = (total_items + page_size - 1) // page_size
+    transactions = (
+        transactions_query.order_by(
+            Transaction.transaction_date.desc(), Transaction.id.desc()
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": transactions,
+        "page": page,
+        "page_size": page_size,
+        "total_items": total_items,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_previous": total_items > 0 and page > 1,
+    }
 
 
-@app.get("/businesses/{business_id}/summary")
+@app.get(
+    "/businesses/{business_id}/summary",
+    response_model=BusinessSummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get a business financial summary",
+    description="Returns Decimal-safe income, expense, net cash flow, and transaction count for an owned business.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("Dates must be valid and start_date must not be later than end_date."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+    },
+)
 def business_summary(
     business_id: int,
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: date | None = Query(default=None, description="Inclusive lower transaction-date bound in YYYY-MM-DD format."),
+    end_date: date | None = Query(default=None, description="Inclusive upper transaction-date bound in YYYY-MM-DD format."),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
     if start_date is not None and end_date is not None and start_date > end_date:
         raise HTTPException(
-            status_code=422,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="start_date must be on or before end_date",
         )
 
@@ -531,7 +699,7 @@ def business_summary(
 
     for transaction_type, amount in amounts_by_type:
         transaction_count += 1
-        decimal_amount = Decimal(str(amount))
+        decimal_amount = amount
         if transaction_type == "income":
             total_income += decimal_amount
         else:
@@ -539,14 +707,25 @@ def business_summary(
 
     net_cash_flow = total_income - total_expenses
     return {
-        "total_income": format(total_income, "f"),
-        "total_expenses": format(total_expenses, "f"),
-        "net_cash_flow": format(net_cash_flow, "f"),
+        "total_income": money_to_string(total_income),
+        "total_expenses": money_to_string(total_expenses),
+        "net_cash_flow": money_to_string(net_cash_flow),
         "transaction_count": transaction_count,
     }
 
 
-@app.get("/businesses/{business_id}/category-summary")
+@app.get(
+    "/businesses/{business_id}/category-summary",
+    response_model=CategorySummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get a category financial summary",
+    description="Groups an owned business's transactions by category, using Uncategorized for null categories.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+    },
+)
 def business_category_summary(
     business_id: int,
     business: Business = Depends(get_owned_business),
@@ -569,9 +748,9 @@ def business_category_summary(
             },
         )
         if transaction_type == "income":
-            totals["total_income"] += Decimal(str(amount))
+            totals["total_income"] += amount
         else:
-            totals["total_expenses"] += Decimal(str(amount))
+            totals["total_expenses"] += amount
         totals["transaction_count"] += 1
 
     category_summaries = []
@@ -580,10 +759,10 @@ def business_category_summary(
         category_summaries.append(
             {
                 "category": category if category is not None else "Uncategorized",
-                "total_income": format(totals["total_income"], "f"),
-                "total_expenses": format(totals["total_expenses"], "f"),
-                "net_cash_flow": format(
-                    totals["total_income"] - totals["total_expenses"], "f"
+                "total_income": money_to_string(totals["total_income"]),
+                "total_expenses": money_to_string(totals["total_expenses"]),
+                "net_cash_flow": money_to_string(
+                    totals["total_income"] - totals["total_expenses"]
                 ),
                 "transaction_count": totals["transaction_count"],
             }
@@ -592,17 +771,29 @@ def business_category_summary(
     return {"category_summaries": category_summaries}
 
 
-@app.get("/businesses/{business_id}/monthly-summary")
+@app.get(
+    "/businesses/{business_id}/monthly-summary",
+    response_model=MonthlySummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get a monthly financial summary",
+    description="Groups an owned business's transactions by calendar month in chronological order.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_404_NOT_FOUND: error_response("Business not found."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("Dates must be valid and start_date must not be later than end_date."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+    },
+)
 def business_monthly_summary(
     business_id: int,
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: date | None = Query(default=None, description="Inclusive lower transaction-date bound in YYYY-MM-DD format."),
+    end_date: date | None = Query(default=None, description="Inclusive upper transaction-date bound in YYYY-MM-DD format."),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
     if start_date is not None and end_date is not None and start_date > end_date:
         raise HTTPException(
-            status_code=422,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="start_date must be on or before end_date",
         )
 
@@ -628,9 +819,9 @@ def business_monthly_summary(
             },
         )
         if transaction_type == "income":
-            totals["total_income"] += Decimal(str(amount))
+            totals["total_income"] += amount
         else:
-            totals["total_expenses"] += Decimal(str(amount))
+            totals["total_expenses"] += amount
         totals["transaction_count"] += 1
 
     monthly_summaries = []
@@ -639,10 +830,10 @@ def business_monthly_summary(
         monthly_summaries.append(
             {
                 "month": month,
-                "total_income": format(totals["total_income"], "f"),
-                "total_expenses": format(totals["total_expenses"], "f"),
-                "net_cash_flow": format(
-                    totals["total_income"] - totals["total_expenses"], "f"
+                "total_income": money_to_string(totals["total_income"]),
+                "total_expenses": money_to_string(totals["total_expenses"]),
+                "net_cash_flow": money_to_string(
+                    totals["total_income"] - totals["total_expenses"]
                 ),
                 "transaction_count": totals["transaction_count"],
             }
@@ -667,8 +858,13 @@ def transaction_to_dict(transaction: Transaction):
         "business_id": transaction.business_id,
         "transaction_date": transaction.transaction_date.isoformat(),
         "description": transaction.description,
-        "amount": transaction.amount,
+        "amount": money_to_string(transaction.amount),
         "transaction_type": transaction.transaction_type,
         "category": transaction.category,
         "created_at": transaction.created_at.isoformat(),
     }
+
+
+def money_to_string(amount: Decimal) -> str:
+    """Render a fixed-scale Decimal without converting it through float."""
+    return format(amount, ".4f")

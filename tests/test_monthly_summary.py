@@ -8,7 +8,7 @@ def create_business(client):
             "monthly_revenue": 12000,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
     return response.json()["business"]["id"]
 
 
@@ -22,7 +22,7 @@ def add_transaction(client, business_id, transaction_date, amount, transaction_t
             "transaction_type": transaction_type,
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
 
 
 def test_monthly_summary_combines_transactions_in_same_month(client):
@@ -38,9 +38,9 @@ def test_monthly_summary_combines_transactions_in_same_month(client):
         "monthly_summaries": [
             {
                 "month": "2026-01",
-                "total_income": "0.3",
-                "total_expenses": "0.05",
-                "net_cash_flow": "0.25",
+                "total_income": "0.3000",
+                "total_expenses": "0.0500",
+                "net_cash_flow": "0.2500",
                 "transaction_count": 3,
             }
         ]
@@ -62,9 +62,9 @@ def test_monthly_summary_orders_months_chronologically(client):
         "2026-03",
     ]
     assert [item["net_cash_flow"] for item in response.json()["monthly_summaries"]] == [
-        "10.0",
-        "-5.0",
-        "30.0",
+        "10.0000",
+        "-5.0000",
+        "30.0000",
     ]
 
 
@@ -84,9 +84,9 @@ def test_monthly_summary_date_bounds_are_inclusive(client):
     assert response.json()["monthly_summaries"] == [
         {
             "month": "2026-12",
-            "total_income": "10.0",
-            "total_expenses": "3.0",
-            "net_cash_flow": "7.0",
+            "total_income": "10.0000",
+            "total_expenses": "3.0000",
+            "net_cash_flow": "7.0000",
             "transaction_count": 2,
         }
     ]

@@ -25,10 +25,14 @@ def test_business_profile_accepts_valid_data(client):
 
     response = client.post("/businesses", json=profile)
 
-    assert response.status_code == 200
+    assert response.status_code == 201
     body = response.json()
     assert body["message"] == "Business profile received"
-    assert body["business"] == {"id": 1, **profile}
+    assert body["business"] == {
+        "id": 1,
+        **profile,
+        "monthly_revenue": "12000.0000",
+    }
 
     retrieved = client.get(f"/businesses/{body['business']['id']}")
     assert retrieved.status_code == 200

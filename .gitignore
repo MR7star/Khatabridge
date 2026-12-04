@@ -9,6 +9,13 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
+# JavaScript dependencies and tool caches
+node_modules/
+.vite/
+.vitest/
+.vitest-cache/
+*.tsbuildinfo
+
 # Virtual environments
 .venv/
 venv/

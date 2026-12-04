@@ -55,6 +55,7 @@ def test_openapi_has_response_models_for_all_api_endpoints():
         ("/auth/register", "post"): "UserRegistrationResponse",
         ("/auth/login", "post"): "LoginTokenResponse",
         ("/businesses", "post"): "BusinessCreateResponse",
+        ("/businesses", "get"): "BusinessListResponse",
         ("/businesses/{business_id}", "get"): "BusinessReadResponse",
         ("/businesses/{business_id}/transactions", "post"): "TransactionCreateResponse",
         ("/businesses/{business_id}/transactions", "get"): "PaginatedResponse_TransactionResponse_",
@@ -87,6 +88,7 @@ def test_openapi_protects_business_routes_and_leaves_public_routes_public():
 
     protected_operations = [
         paths["/businesses"]["post"],
+        paths["/businesses"]["get"],
         paths["/businesses/{business_id}"]["get"],
         paths["/businesses/{business_id}/transactions"]["post"],
         paths["/businesses/{business_id}/transactions"]["get"],
@@ -105,6 +107,7 @@ def test_openapi_documents_standard_success_and_expected_error_codes():
     assert "201" in paths["/auth/register"]["post"]["responses"]
     assert "200" in paths["/auth/login"]["post"]["responses"]
     assert "201" in paths["/businesses"]["post"]["responses"]
+    assert "200" in paths["/businesses"]["get"]["responses"]
     assert "200" in paths["/businesses/{business_id}"]["get"]["responses"]
     assert "201" in paths["/businesses/{business_id}/transactions"]["post"]["responses"]
     assert "200" in paths["/businesses/{business_id}/transactions"]["get"]["responses"]

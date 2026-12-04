@@ -45,6 +45,7 @@ def test_unauthenticated_users_cannot_access_protected_business_routes(
 ):
     business_id = create_business(client)
     route_requests = [
+        ("get", "/businesses"),
         ("get", f"/businesses/{business_id}"),
         ("post", f"/businesses/{business_id}/transactions"),
         ("get", f"/businesses/{business_id}/transactions"),

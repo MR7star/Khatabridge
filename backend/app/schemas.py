@@ -75,6 +75,10 @@ class BusinessReadResponse(BaseModel):
     business: BusinessProfileResponse
 
 
+class BusinessListResponse(BaseModel):
+    businesses: list[BusinessProfileResponse]
+
+
 class TransactionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

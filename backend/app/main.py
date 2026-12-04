@@ -36,6 +36,7 @@ from backend.app.http_security import (
 from backend.app.models import Base, Business, Transaction, User
 from backend.app.schemas import (
     BusinessCreateResponse,
+    BusinessListResponse,
     BusinessReadResponse,
     BusinessSummaryResponse,
     CategorySummaryResponse,
@@ -561,6 +562,29 @@ def create_business(
     db.add(business)
     commit_or_internal_error(db, business)
     return {"message": "Business profile received", "business": business}
+
+
+@app.get(
+    "/businesses",
+    response_model=BusinessListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List the current user's businesses",
+    description="Returns business profiles owned by the authenticated user, ordered by ID.",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+    },
+)
+def list_businesses(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    businesses = (
+        db.query(Business)
+        .filter(Business.owner_id == current_user.id)
+        .order_by(Business.id.asc())
+        .all()
+    )
+    return {"businesses": businesses}
 
 
 @app.get(

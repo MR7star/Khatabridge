@@ -7,6 +7,7 @@ import {
   type BusinessProfile,
   type BusinessProfileCreate,
 } from '../api/businesses';
+import { useTransactionApi, type Transaction, type TransactionType } from '../api/transactions';
 
 type ProfileForm = BusinessProfileCreate;
 type FormErrors = Partial<Record<keyof ProfileForm, string>>;
@@ -187,6 +188,7 @@ export function DashboardPage() {
           )}
 
           {!showForm && selectedBusiness && (
+            <>
             <section className="workspace-card profile-card" aria-labelledby="profile-title">
               <div className="profile-card-heading">
                 <div>
@@ -226,6 +228,8 @@ export function DashboardPage() {
                 Add another business
               </button>
             </section>
+            <TransactionWorkspace key={selectedBusiness.id} business={selectedBusiness} />
+            </>
           )}
 
           {showForm && (
@@ -295,6 +299,145 @@ export function DashboardPage() {
       <p className="workspace-footnote">Your profile is available only to your signed-in account.</p>
     </main>
   );
+}
+
+function TransactionWorkspace({ business }: { business: BusinessProfile }) {
+  const api = useTransactionApi();
+  const [items, setItems] = useState<Transaction[]>([]);
+  const [loadedBusinessId, setLoadedBusinessId] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+  const [categoryInput, setCategoryInput] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState('');
+  const [pageInfo, setPageInfo] = useState({ totalPages: 0, hasNext: false, hasPrevious: false });
+  const [form, setForm] = useState({ transaction_date: todayLocal(), description: '', amount: '', transaction_type: 'income' as TransactionType, category: '' });
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setListLoading(true);
+    setListError('');
+    api.listTransactions(business.id, {
+      page,
+      page_size: 20,
+      ...(categoryFilter ? { category: categoryFilter } : {}),
+    }).then((result) => {
+      if (!active) return;
+      setItems(result.items);
+      setLoadedBusinessId(business.id);
+      setPageInfo({ totalPages: result.total_pages, hasNext: result.has_next, hasPrevious: result.has_previous });
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setItems([]);
+      setLoadedBusinessId(business.id);
+      setListError(safeTransactionError(error, 'We could not load transactions. Please try again.'));
+    }).finally(() => {
+      if (active) setListLoading(false);
+    });
+    return () => { active = false; };
+    // API function is stable for this mount's auth session; reload is driven by business, page, filter, or refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [business.id, page, categoryFilter, refresh]);
+
+  function validate() {
+    if (!form.transaction_date) return 'Choose a transaction date.';
+    if (!form.description.trim()) return 'Enter a description.';
+    if (!/^(?:\d+(?:\.\d{0,4})?|\.\d{1,4})$/.test(form.amount.trim()) || /^0*\.?0*$/.test(form.amount.trim())) {
+      return 'Enter a positive amount with up to four decimal places.';
+    }
+    if (form.category.length > 0 && !form.category.trim()) return 'Category cannot be blank.';
+    return '';
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const validationError = validate();
+    setFormError(validationError);
+    if (validationError) return;
+    setSaving(true);
+    try {
+      await api.createTransaction(business.id, {
+        transaction_date: form.transaction_date,
+        description: form.description.trim(),
+        amount: form.amount.trim(),
+        transaction_type: form.transaction_type,
+        ...(form.category.trim() ? { category: form.category.trim() } : {}),
+      });
+      setForm({ transaction_date: todayLocal(), description: '', amount: '', transaction_type: form.transaction_type, category: '' });
+      setFormError('');
+      setPage(1);
+      setCategoryInput('');
+      setCategoryFilter('');
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      setFormError(safeTransactionError(error, 'We could not save the transaction. Please try again.'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function applyCategory(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPage(1);
+    setCategoryFilter(categoryInput.trim());
+  }
+
+  const currentItems = loadedBusinessId === business.id ? items : [];
+  const currentLoading = listLoading || loadedBusinessId !== business.id;
+
+  return (
+    <section className="transaction-workspace" aria-labelledby="transactions-title">
+      <div className="transaction-heading">
+        <div><p className="eyebrow">RECORD KEEPING</p><h2 id="transactions-title">Transactions</h2></div>
+        <span className="transaction-business">{business.business_name}</span>
+      </div>
+      <div className="transaction-columns">
+        <section className="workspace-card transaction-form-card" aria-labelledby="new-transaction-title">
+          <h3 id="new-transaction-title">Add a transaction</h3>
+          <form onSubmit={submit} noValidate>
+            <div className="form-field"><label htmlFor="transaction-date">Date</label><input id="transaction-date" type="date" value={form.transaction_date} onChange={(event) => setForm({ ...form, transaction_date: event.target.value })} /></div>
+            <div className="form-field"><label htmlFor="transaction-description">Description</label><input id="transaction-description" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} aria-invalid={Boolean(formError && !form.description.trim())} /></div>
+            <div className="form-field"><label htmlFor="transaction-amount">Amount</label><input id="transaction-amount" type="text" inputMode="decimal" value={form.amount} onChange={(event) => setForm({ ...form, amount: event.target.value })} aria-describedby="transaction-amount-hint" /><small id="transaction-amount-hint">Positive amount, up to four decimal places.</small></div>
+            <div className="form-field"><label htmlFor="transaction-type">Type</label><select id="transaction-type" value={form.transaction_type} onChange={(event) => setForm({ ...form, transaction_type: event.target.value as TransactionType })}><option value="income">Income</option><option value="expense">Expense</option></select></div>
+            <div className="form-field"><label htmlFor="transaction-category">Category (optional)</label><input id="transaction-category" value={form.category} onChange={(event) => setForm({ ...form, category: event.target.value })} /></div>
+            {formError && <p role="alert" className="error">{formError}</p>}
+            <button type="submit" disabled={saving}>{saving ? 'Saving transaction…' : 'Save transaction'}</button>
+          </form>
+        </section>
+        <section className="workspace-card transaction-history" aria-labelledby="transaction-history-title">
+          <div className="history-header"><div><h3 id="transaction-history-title">Transaction history</h3><p className="muted">Newest transactions appear first.</p></div></div>
+          <form className="category-filter" onSubmit={applyCategory}>
+            <label htmlFor="category-filter">Filter by exact category</label>
+            <div><input id="category-filter" value={categoryInput} onChange={(event) => setCategoryInput(event.target.value)} /><button type="submit">Apply</button><button className="secondary" type="button" onClick={() => { setCategoryInput(''); setCategoryFilter(''); setPage(1); }}>Clear</button></div>
+          </form>
+          {currentLoading && <div className="loading-panel" role="status">Loading transactions…</div>}
+          {!currentLoading && listError && <div className="transaction-error"><p role="alert" className="error">{listError}</p><button type="button" onClick={() => setRefresh((value) => value + 1)}>Retry</button></div>}
+          {!currentLoading && !listError && currentItems.length === 0 && <p className="transaction-empty">{categoryFilter ? 'No transactions match this category.' : 'No transactions yet. Add the first one using the form.'}</p>}
+          {!currentLoading && !listError && currentItems.length > 0 && <div className="transaction-list">{currentItems.map((transaction) => <article className="transaction-row" key={transaction.id}><div className="transaction-copy"><strong>{transaction.description}</strong><span>{transaction.transaction_date}{transaction.category ? ` · ${transaction.category}` : ' · Uncategorized'}</span></div><div className={`transaction-value ${transaction.transaction_type}`}><span>{transaction.transaction_type === 'income' ? 'Income' : 'Expense'}</span><strong>{formatMoney(transaction.amount)}</strong></div></article>)}</div>}
+          {!currentLoading && !listError && pageInfo.totalPages > 0 && <nav className="pagination" aria-label="Transaction pages"><button className="secondary" type="button" disabled={!pageInfo.hasPrevious} onClick={() => setPage((value) => Math.max(1, value - 1))}>Previous</button><span>Page {page} of {pageInfo.totalPages}</span><button className="secondary" type="button" disabled={!pageInfo.hasNext} onClick={() => setPage((value) => value + 1)}>Next</button></nav>}
+        </section>
+      </div>
+    </section>
+  );
+}
+
+function todayLocal() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function formatMoney(value: string) {
+  const [integer, fraction] = value.split('.');
+  return `${integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${fraction ?? '0000'}`;
+}
+
+function safeTransactionError(error: unknown, fallback: string) {
+  if (error instanceof ApiError && error.status >= 500) return fallback;
+  return error instanceof Error ? error.message : fallback;
 }
 
 function ProfileField({

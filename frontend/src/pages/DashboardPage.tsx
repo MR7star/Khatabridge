@@ -8,6 +8,7 @@ import {
   type BusinessProfileCreate,
 } from '../api/businesses';
 import { useTransactionApi, type Transaction, type TransactionType } from '../api/transactions';
+import { AnalyticsWorkspace } from './AnalyticsWorkspace';
 
 type ProfileForm = BusinessProfileCreate;
 type FormErrors = Partial<Record<keyof ProfileForm, string>>;
@@ -228,7 +229,8 @@ export function DashboardPage() {
                 Add another business
               </button>
             </section>
-            <TransactionWorkspace key={selectedBusiness.id} business={selectedBusiness} />
+            <AnalyticsWorkspace key={`analytics-${selectedBusiness.id}`} business={selectedBusiness} />
+            <TransactionWorkspace key={`transactions-${selectedBusiness.id}`} business={selectedBusiness} />
             </>
           )}
 

@@ -55,7 +55,18 @@ function mockLoginAndList(listResponse: Response) {
   return vi
     .spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(response(loginResult))
-    .mockResolvedValueOnce(listResponse);
+    .mockResolvedValueOnce(listResponse)
+    .mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes('/category-summary')) return Promise.resolve(response({ category_summaries: [] }));
+      if (url.includes('/monthly-summary')) return Promise.resolve(response({ monthly_summaries: [] }));
+      if (url.includes('/summary')) return Promise.resolve(response({
+        total_income: '0.0000', total_expenses: '0.0000', net_cash_flow: '0.0000', transaction_count: 0,
+      }));
+      return Promise.resolve(response({
+        items: [], page: 1, page_size: 20, total_items: 0, total_pages: 0, has_next: false, has_previous: false,
+      }));
+    });
 }
 
 async function signIn(user: ReturnType<typeof userEvent.setup>) {

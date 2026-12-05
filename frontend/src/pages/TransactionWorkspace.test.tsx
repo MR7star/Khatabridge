@@ -35,6 +35,16 @@ function page(items: unknown[], values: Record<string, unknown> = {}) {
   };
 }
 
+function fallbackResponse(input: RequestInfo | URL) {
+  const url = String(input);
+  if (url.includes('/category-summary')) return Promise.resolve(response({ category_summaries: [] }));
+  if (url.includes('/monthly-summary')) return Promise.resolve(response({ monthly_summaries: [] }));
+  if (url.includes('/summary')) return Promise.resolve(response({
+    total_income: '0.0000', total_expenses: '0.0000', net_cash_flow: '0.0000', transaction_count: 0,
+  }));
+  return Promise.resolve(response(page([])));
+}
+
 function renderApp() {
   return render(
     <AuthProvider>
@@ -58,10 +68,18 @@ async function signIn(user: ReturnType<typeof userEvent.setup>) {
 }
 
 function mockApp(businesses: unknown[], ...transactionResponses: Response[]) {
-  const queue = [response(login), response({ businesses }), ...transactionResponses];
-  return vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
-    Promise.resolve(queue.shift() ?? response(page([]))),
-  );
+  const transactionQueue = [...transactionResponses];
+  return vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = String(input);
+    if (url.endsWith('/auth/login')) return Promise.resolve(response(login));
+    if (url.endsWith('/businesses') && (init?.method ?? 'GET') === 'GET') {
+      return Promise.resolve(response({ businesses }));
+    }
+    if (url.includes('/transactions')) {
+      return Promise.resolve(transactionQueue.shift() ?? response(page([])));
+    }
+    return fallbackResponse(input);
+  });
 }
 
 afterEach(() => {
@@ -73,23 +91,26 @@ describe('transaction workspace', () => {
   it('shows loading and then an empty transaction state', async () => {
     let resolveTransactions!: (value: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolveTransactions = resolve; });
-    const fetch = vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(response(login))
-      .mockResolvedValueOnce(response({ businesses: [firstBusiness] }))
-      .mockImplementationOnce(() => pending);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/login')) return Promise.resolve(response(login));
+      if (url.endsWith('/businesses')) return Promise.resolve(response({ businesses: [firstBusiness] }));
+      if (url.includes('/transactions')) return pending;
+      return fallbackResponse(input);
+    });
     const user = userEvent.setup();
     renderApp();
     await signIn(user);
 
     expect(await screen.findByRole('heading', { name: 'Transactions' })).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/loading transactions/i);
+    expect(screen.getByText(/loading transactions/i)).toBeInTheDocument();
     await act(async () => { resolveTransactions(response(page([]))); });
     expect(await screen.findByText(/no transactions yet/i)).toBeInTheDocument();
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes('/transactions?'))).toHaveLength(1);
   });
 
   it('creates a transaction, trims text fields, preserves decimal text, and reloads history', async () => {
-    const created = transaction(10, { description: 'Market stock', amount: '0.1000', category: 'Stock' });
+    const created = transaction(10, { description: 'Market stock', amount: '0.1000', category: 'Stock', transaction_type: 'expense' });
     const fetch = mockApp(
       [firstBusiness], response(page([])), response({ transaction: created }, 201), response(page([created])),
     );
@@ -106,8 +127,10 @@ describe('transaction workspace', () => {
 
     expect(await screen.findByText('Market stock')).toBeInTheDocument();
     expect(screen.getByText('0.1000')).toBeInTheDocument();
-    expect(screen.getByText(/expense/i)).toBeInTheDocument();
-    const [url, options] = fetch.mock.calls[3];
+    expect(document.querySelector('.transaction-value.expense')).toBeInTheDocument();
+    const [url, options] = fetch.mock.calls.find(([requestUrl, requestOptions]) =>
+      String(requestUrl).endsWith('/businesses/1/transactions') && requestOptions?.method === 'POST',
+    )!;
     expect(url).toMatch(/\/businesses\/1\/transactions$/);
     expect(options?.method).toBe('POST');
     expect(JSON.parse(String(options?.body))).toEqual({
@@ -115,8 +138,9 @@ describe('transaction workspace', () => {
       description: 'Market stock', amount: '0.1000', transaction_type: 'expense', category: 'Stock',
     });
     expect(JSON.parse(String(options?.body))).not.toHaveProperty('owner_id');
-    expect(fetch.mock.calls[2][1]?.headers).toEqual({ Authorization: 'Bearer workspace-token' });
-    expect(fetch.mock.calls[3][1]?.headers).toEqual({
+    const listCall = fetch.mock.calls.find(([requestUrl]) => String(requestUrl).includes('/businesses/1/transactions?'));
+    expect(listCall?.[1]?.headers).toEqual({ Authorization: 'Bearer workspace-token' });
+    expect(options?.headers).toEqual({
       'Content-Type': 'application/json', Authorization: 'Bearer workspace-token',
     });
   });
@@ -162,8 +186,7 @@ describe('transaction workspace', () => {
 
     await user.type(screen.getByLabelText(/filter by exact category/i), ' Retail ');
     await user.click(screen.getByRole('button', { name: 'Apply' }));
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
-    expect(fetch.mock.calls[3][0]).toContain('category=Retail');
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes('category=Retail'))).toBe(true));
     expect(screen.getByText('Page 1 of 1')).toBeInTheDocument();
 
     // Clear the filter and navigate to the server's second page.
@@ -175,11 +198,19 @@ describe('transaction workspace', () => {
   });
 
   it('retries a failed history request and hides internal server details', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(response(login))
-      .mockResolvedValueOnce(response({ businesses: [firstBusiness] }))
-      .mockResolvedValueOnce(response({ detail: 'postgres password hidden' }, 500))
-      .mockResolvedValueOnce(response(page([])));
+    let transactionAttempts = 0;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/login')) return Promise.resolve(response(login));
+      if (url.endsWith('/businesses')) return Promise.resolve(response({ businesses: [firstBusiness] }));
+      if (url.includes('/transactions')) {
+        transactionAttempts += 1;
+        return Promise.resolve(transactionAttempts === 1
+          ? response({ detail: 'postgres password hidden' }, 500)
+          : response(page([])));
+      }
+      return fallbackResponse(input);
+    });
     const user = userEvent.setup();
     renderApp();
     await signIn(user);
@@ -187,7 +218,7 @@ describe('transaction workspace', () => {
     expect(screen.queryByText(/postgres password/i)).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText(/no transactions yet/i)).toBeInTheDocument();
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes('/transactions?'))).toHaveLength(2);
   });
 
   it('shows create errors without discarding the entered transaction', async () => {
@@ -202,15 +233,18 @@ describe('transaction workspace', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Invalid transaction');
     expect(screen.getByLabelText('Description')).toHaveValue('Cash sale');
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes('/transactions'))).toHaveLength(2);
   });
 
   it('loads transactions for the newly selected business without retaining old rows', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(response(login))
-      .mockResolvedValueOnce(response({ businesses: [firstBusiness, secondBusiness] }))
-      .mockResolvedValueOnce(response(page([transaction(1, { description: 'Corner sale' })])))
-      .mockResolvedValueOnce(response(page([transaction(2, { business_id: 2, description: 'Tea sale' })])));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/login')) return Promise.resolve(response(login));
+      if (url.endsWith('/businesses')) return Promise.resolve(response({ businesses: [firstBusiness, secondBusiness] }));
+      if (url.includes('/businesses/1/transactions')) return Promise.resolve(response(page([transaction(1, { description: 'Corner sale' })])));
+      if (url.includes('/businesses/2/transactions')) return Promise.resolve(response(page([transaction(2, { business_id: 2, description: 'Tea sale' })])));
+      return fallbackResponse(input);
+    });
     const user = userEvent.setup();
     renderApp();
     await signIn(user);
@@ -219,17 +253,20 @@ describe('transaction workspace', () => {
 
     expect(await screen.findByText('Tea sale')).toBeInTheDocument();
     expect(screen.queryByText('Corner sale')).not.toBeInTheDocument();
-    expect(fetch.mock.calls[3][0]).toMatch(/\/businesses\/2\/transactions\?/);
+    expect(fetch.mock.calls.some(([url]) => String(url).match(/\/businesses\/2\/transactions\?/))).toBe(true);
   });
 
   it('ignores a stale transaction response after switching businesses', async () => {
     let resolveFirstBusiness!: (value: Response) => void;
     const staleRequest = new Promise<Response>((resolve) => { resolveFirstBusiness = resolve; });
-    const fetch = vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(response(login))
-      .mockResolvedValueOnce(response({ businesses: [firstBusiness, secondBusiness] }))
-      .mockImplementationOnce(() => staleRequest)
-      .mockResolvedValueOnce(response(page([transaction(2, { business_id: 2, description: 'Current tea sale' })])));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/login')) return Promise.resolve(response(login));
+      if (url.endsWith('/businesses')) return Promise.resolve(response({ businesses: [firstBusiness, secondBusiness] }));
+      if (url.includes('/businesses/1/transactions')) return staleRequest;
+      if (url.includes('/businesses/2/transactions')) return Promise.resolve(response(page([transaction(2, { business_id: 2, description: 'Current tea sale' })])));
+      return fallbackResponse(input);
+    });
     const user = userEvent.setup();
     renderApp();
     await signIn(user);
@@ -242,7 +279,7 @@ describe('transaction workspace', () => {
     });
     expect(screen.getByText('Current tea sale')).toBeInTheDocument();
     expect(screen.queryByText('Stale corner sale')).not.toBeInTheDocument();
-    expect(fetch.mock.calls[2][0]).toMatch(/\/businesses\/1\/transactions\?/);
-    expect(fetch.mock.calls[3][0]).toMatch(/\/businesses\/2\/transactions\?/);
+    expect(fetch.mock.calls.some(([url]) => String(url).match(/\/businesses\/1\/transactions\?/))).toBe(true);
+    expect(fetch.mock.calls.some(([url]) => String(url).match(/\/businesses\/2\/transactions\?/))).toBe(true);
   });
 });

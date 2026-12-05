@@ -1,3 +1,4 @@
+
 from sqlalchemy import (
     CheckConstraint,
     Date,
@@ -7,6 +8,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -43,6 +45,11 @@ class Business(Base):
         index=True,
     )
     owner = relationship("User", back_populates="businesses")
+    documents = relationship(
+        "Document",
+        back_populates="business",
+        cascade="all, delete-orphan",
+    )
 
 
 class Transaction(Base):
@@ -64,3 +71,39 @@ class Transaction(Base):
     created_at = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class Document(Base):
+    __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint(
+            "processing_status IN ('uploaded', 'processing', 'completed', 'failed')",
+            name="ck_documents_processing_status",
+        ),
+        CheckConstraint(
+            "file_type IN ('pdf', 'jpg', 'jpeg', 'png')",
+            name="ck_documents_file_type",
+        ),
+        CheckConstraint("file_size > 0", name="ck_documents_file_size"),
+    )
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    business_id = mapped_column(
+        ForeignKey("businesses.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    original_filename = mapped_column(String(255), nullable=False)
+    stored_filename = mapped_column(String(255), nullable=False, unique=True)
+    file_path = mapped_column(String(1024), nullable=False)
+    file_type = mapped_column(String(10), nullable=False)
+    file_size = mapped_column(Integer, nullable=False)
+    processing_status = mapped_column(
+        String(20), nullable=False, default="uploaded", server_default="uploaded"
+    )
+    extracted_text = mapped_column(Text, nullable=True)
+    created_at = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    business = relationship("Business", back_populates="documents")

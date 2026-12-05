@@ -48,3 +48,6 @@ htmlcov/
 *.log
 *.tmp
 *.swp
+
+# Uploaded financial documents
+backend/uploads/

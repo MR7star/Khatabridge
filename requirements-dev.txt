@@ -6,3 +6,4 @@ alembic
 pwdlib[argon2]
 PyJWT
 redis
+python-multipart

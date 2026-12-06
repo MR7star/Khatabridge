@@ -249,6 +249,39 @@ The upload body limit is 10 MiB plus 64 KiB. The allowance covers multipart boun
 
 Errors include `400` for empty files or unsafe filenames, `401` for invalid or missing authentication, `404` for absent or non-owned businesses, `413` for excessive size, `415` for an unsupported format or signature mismatch, `422` for a missing or malformed upload field, and generic `500` for storage or database failures.
 
+### Document management
+
+Every route requires `Authorization: Bearer <access_token>`. You must own the business, and the document ID must belong to that business. Metadata responses exclude the storage filename, internal path, and extracted text.
+
+| Method and path | Success |
+|---|---|
+| `GET /businesses/{business_id}/documents` | `200` with a paginated list of document metadata |
+| `GET /businesses/{business_id}/documents/{document_id}` | `200` with `{"document": {…}}`, the same metadata shape as upload |
+| `GET /businesses/{business_id}/documents/{document_id}/download` | `200` with the original file streamed as an attachment |
+| `DELETE /businesses/{business_id}/documents/{document_id}` | `204` with an empty response body |
+
+List filters accept `processing_status` (`uploaded`, `processing`, `completed`, `failed`) and `file_type` (`pdf`, `jpg`, `jpeg`, `png`). Filters match exact values and apply before counting and paginating. The `page` default is `1`, and `page_size` defaults to `20` with a range of `1`–`100`. Documents are ordered by creation time, newest first, then highest document ID first. An empty or out of range page returns `items: []`.
+
+```http
+GET /businesses/7/documents?processing_status=uploaded&file_type=pdf&page=1&page_size=10
+Authorization: Bearer <access_token>
+```
+
+```json
+{"items":[{"id":14,"business_id":7,"original_filename":"receipt.pdf","file_type":"pdf","file_size":18452,"processing_status":"uploaded","created_at":"2026-12-06T10:30:00Z"}],"page":1,"page_size":10,"total_items":1,"total_pages":1,"has_next":false,"has_previous":false}
+```
+
+```powershell
+curl.exe -H "Authorization: Bearer $token" -o receipt.pdf http://127.0.0.1:8000/businesses/7/documents/14/download
+curl.exe -X DELETE -H "Authorization: Bearer $token" http://127.0.0.1:8000/businesses/7/documents/14
+```
+
+Downloads use the stored format's media type, an encoded attachment filename, and `Cache-Control: private, no-store`. They return `404` if the file is missing. Other errors include `401` for missing or invalid authentication, `404` for an unavailable business or document, `409` when deletion conflicts with processing or a pending deletion, `422` for invalid route or filter parameters, and generic `500` responses for storage or database failures.
+
+Deletion locks the document row in PostgreSQL, stages the file in private storage, deletes and commits the metadata, then removes the staged file. If the file was already absent, the metadata can still be deleted. If the database write fails, the API attempts to restore the staged file and roll back. If final file removal fails after commit, the API returns `500` and the staged file remains private for operator cleanup. A process crash or ambiguous commit result can require manually reconciling staged files against database rows. Keep the upload directory writable only by the application account and trusted operators.
+
+Documents can be managed through the API. The project has no public document sharing or automatic extraction. A future business deletion flow will need to clean up physical files because database cascades only remove document rows.
+
 ### Transactions
 
 Create a transaction for an owned business:

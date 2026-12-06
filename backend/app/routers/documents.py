@@ -1,8 +1,12 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import parse_options_header
@@ -14,7 +18,15 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from backend.app.models import Business, Document
-from backend.app.schemas import DocumentResponse, DocumentUploadResponse, ErrorResponse
+from backend.app.schemas import (
+    DocumentFileType,
+    DocumentReadResponse,
+    DocumentResponse,
+    DocumentStatus,
+    DocumentUploadResponse,
+    ErrorResponse,
+    PaginatedResponse,
+)
 from backend.app.services import document_storage
 from backend.app.services.document_validation import (
     MAX_DOCUMENT_BYTES,
@@ -25,12 +37,21 @@ from backend.app.services.document_validation import (
 
 
 DOCUMENT_UPLOAD_PATH = "/businesses/{business_id}/documents"
+DOCUMENT_PATH = f"{DOCUMENT_UPLOAD_PATH}/{{document_id}}"
 # One file needs only a boundary and part headers. 64 KiB leaves room for
 # encoding and client header variation while keeping each request bounded.
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 MAX_DOCUMENT_REQUEST_BYTES = MAX_DOCUMENT_BYTES + MULTIPART_OVERHEAD_BYTES
 INVALID_UPLOAD = "Provide exactly one document in the multipart file field."
 UPLOAD_FAILED = "An unexpected document upload error occurred."
+MANAGEMENT_FAILED = "An unexpected document management error occurred."
+DOCUMENT_NOT_FOUND = "Document not found"
+DOCUMENT_MEDIA_TYPES = {
+    "pdf": "application/pdf",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+}
 logger = logging.getLogger(__name__)
 
 
@@ -108,10 +129,137 @@ def persist_upload(
     return response
 
 
+def business_documents(db: Session, business: Business):
+    return db.query(Document).filter(Document.business_id == business.id)
+
+
+def get_business_document(
+    db: Session, business: Business, document_id: int, *, lock: bool = False
+) -> Document:
+    query = business_documents(db, business).filter(Document.id == document_id)
+    if lock:
+        query = query.with_for_update()
+    document = query.one_or_none()
+    if document is None:
+        raise HTTPException(404, detail=DOCUMENT_NOT_FOUND)
+    return document
+
+
+def stored_path(document: Document) -> str:
+    expected_path = f"{document.business_id}/{document.stored_filename}"
+    if (
+        document.file_path != expected_path
+        or document.file_type not in DOCUMENT_MEDIA_TYPES
+        or not document.stored_filename.endswith(f".{document.file_type}")
+    ):
+        raise document_storage.DocumentStorageError("Invalid document storage metadata.")
+    return expected_path
+
+
+class DocumentDownload(StreamingResponse):
+    def __init__(self, file: BinaryIO, document: Document):
+        encoded = quote(document.original_filename, safe="")
+        fallback = (
+            encoded if encoded == document.original_filename else f"document.{document.file_type}"
+        )
+        disposition = f'attachment; filename="{fallback}"; ' f"filename*=UTF-8''{encoded}"
+        super().__init__(
+            iter(lambda: file.read(64 * 1024), b""),
+            media_type=DOCUMENT_MEDIA_TYPES[document.file_type],
+            headers={
+                "Content-Disposition": disposition,
+                "Cache-Control": "private, no-store",
+            },
+        )
+        self.file = file
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except OSError:
+            logger.error("Document download stream failed.")
+            raise RuntimeError("Document download stream failed.") from None
+        finally:
+            self.file.close()
+
+
+def remove_document(db: Session, document: Document, upload_directory: Path) -> None:
+    if document.processing_status == "processing":
+        raise HTTPException(409, detail="Document is being processed.")
+
+    file_path = stored_path(document)
+    try:
+        staged = document_storage.stage_document_deletion(
+            file_path, upload_directory=upload_directory
+        )
+    except document_storage.DocumentDeletionPendingError:
+        raise HTTPException(409, detail="Document deletion is pending.") from None
+
+    try:
+        deleted = db.query(Document).filter(
+            Document.id == document.id,
+            Document.business_id == document.business_id,
+            Document.processing_status != "processing",
+        ).delete(synchronize_session=False)
+        if not deleted:
+            raise HTTPException(404, detail=DOCUMENT_NOT_FOUND)
+        db.commit()
+    except (SQLAlchemyError, HTTPException):
+        # Keep the row lock when possible until the file is back in place.
+        try:
+            if staged:
+                document_storage.restore_staged_document(
+                    file_path, upload_directory=upload_directory
+                )
+        except (OSError, document_storage.DocumentStorageError):
+            logger.error("Document deletion file restoration failed.")
+        finally:
+            db.rollback()
+        raise
+
+    if staged:
+        try:
+            document_storage.delete_document(
+                file_path, upload_directory=upload_directory, staged=True
+            )
+        except (OSError, document_storage.DocumentStorageError):
+            # The row is gone. Leave the inaccessible file staged for cleanup.
+            logger.error("Document deletion staging cleanup failed.")
+            raise HTTPException(500, detail=MANAGEMENT_FAILED) from None
+
+
+class DocumentRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except (SQLAlchemyError, OSError, document_storage.DocumentStorageError):
+                raise HTTPException(500, detail=MANAGEMENT_FAILED) from None
+
+        return handle
+
+
+def management_errors(*, conflict: bool = False):
+    descriptions = {
+        401: "A valid bearer token is required.",
+        404: "Business or document not found.",
+        422: "A path or query parameter failed validation.",
+        500: "An unexpected storage or database error occurred.",
+    }
+    if conflict:
+        descriptions[409] = "Document processing or deletion is in progress."
+    return {
+        code: {"model": ErrorResponse, "description": description}
+        for code, description in descriptions.items()
+    }
+
+
 def create_document_router(
     get_db: Callable, get_owned_business: Callable
 ) -> APIRouter:
-    router = APIRouter(tags=["Documents"])
+    router = APIRouter(tags=["Documents"], route_class=DocumentRoute)
 
     @router.post(
         DOCUMENT_UPLOAD_PATH,
@@ -163,5 +311,104 @@ def create_document_router(
             return await run_in_threadpool(persist_upload, file, business, db, upload_directory)
         finally:
             await form.close()
+
+    @router.get(
+        DOCUMENT_UPLOAD_PATH,
+        response_model=PaginatedResponse[DocumentResponse],
+        summary="List documents for an owned business",
+        responses=management_errors(),
+    )
+    def list_documents(
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+        processing_status: DocumentStatus | None = None,
+        file_type: DocumentFileType | None = None,
+        business: Business = Depends(get_owned_business),
+        db: Session = Depends(get_db),
+    ):
+        query = business_documents(db, business)
+        if processing_status is not None:
+            query = query.filter(Document.processing_status == processing_status)
+        if file_type is not None:
+            query = query.filter(Document.file_type == file_type)
+        total_items = query.count()
+        total_pages = (total_items + page_size - 1) // page_size
+        documents = []
+        if page <= total_pages:
+            documents = (
+                query.order_by(Document.created_at.desc(), Document.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+                .all()
+            )
+        return {
+            "items": documents,
+            "page": page,
+            "page_size": page_size,
+            "total_items": total_items,
+            "total_pages": total_pages,
+            "has_next": page < total_pages,
+            "has_previous": total_items > 0 and page > 1,
+        }
+
+    @router.get(
+        DOCUMENT_PATH,
+        response_model=DocumentReadResponse,
+        summary="Read document metadata",
+        responses=management_errors(),
+    )
+    def read_document(
+        document_id: int,
+        business: Business = Depends(get_owned_business),
+        db: Session = Depends(get_db),
+    ):
+        return {"document": get_business_document(db, business, document_id)}
+
+    @router.get(
+        f"{DOCUMENT_PATH}/download",
+        response_class=StreamingResponse,
+        summary="Download a private document as an attachment",
+        responses={
+            200: {
+                "description": "Original uploaded file.",
+                "content": {
+                    media_type: {"schema": {"type": "string", "format": "binary"}}
+                    for media_type in sorted(set(DOCUMENT_MEDIA_TYPES.values()))
+                },
+            },
+            **management_errors(),
+        },
+    )
+    def download_document(
+        document_id: int,
+        business: Business = Depends(get_owned_business),
+        db: Session = Depends(get_db),
+        upload_directory: Path = Depends(get_upload_directory),
+    ) -> StreamingResponse:
+        document = get_business_document(db, business, document_id)
+        try:
+            file = document_storage.open_document(
+                stored_path(document), upload_directory=upload_directory
+            )
+        except FileNotFoundError:
+            raise HTTPException(404, detail=DOCUMENT_NOT_FOUND) from None
+        return DocumentDownload(file, document)
+
+    @router.delete(
+        DOCUMENT_PATH,
+        status_code=204,
+        response_class=Response,
+        summary="Delete a document and its stored file",
+        responses=management_errors(conflict=True),
+    )
+    def delete_owned_document(
+        document_id: int,
+        business: Business = Depends(get_owned_business),
+        db: Session = Depends(get_db),
+        upload_directory: Path = Depends(get_upload_directory),
+    ) -> Response:
+        document = get_business_document(db, business, document_id, lock=True)
+        remove_document(db, document, upload_directory)
+        return Response(status_code=204)
 
     return router

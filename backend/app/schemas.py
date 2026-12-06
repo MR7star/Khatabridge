@@ -101,19 +101,27 @@ class TransactionCreateResponse(BaseModel):
     transaction: TransactionResponse
 
 
+DocumentFileType = Literal["pdf", "jpg", "jpeg", "png"]
+DocumentStatus = Literal["uploaded", "processing", "completed", "failed"]
+
+
 class DocumentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     business_id: int
     original_filename: str
-    file_type: Literal["pdf", "jpg", "jpeg", "png"]
+    file_type: DocumentFileType
     file_size: int
-    processing_status: Literal["uploaded"]
+    processing_status: DocumentStatus
     created_at: datetime
 
 
 class DocumentUploadResponse(BaseModel):
+    document: DocumentResponse
+
+
+class DocumentReadResponse(BaseModel):
     document: DocumentResponse
 
 

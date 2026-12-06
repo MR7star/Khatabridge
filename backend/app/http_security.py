@@ -77,7 +77,7 @@ def configure_cors(
             CORSMiddleware,
             allow_origins=allowed_origins,
             allow_credentials=allow_credentials,
-            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
 

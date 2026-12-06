@@ -18,10 +18,15 @@ from .document_validation import (
 DEFAULT_UPLOAD_DIRECTORY = Path(__file__).resolve().parents[2] / "uploads"
 _CHUNK_BYTES = 64 * 1024
 _STORAGE_PATH = re.compile(r"[1-9][0-9]*/[0-9a-f]{32}\.(?:pdf|jpg|jpeg|png)")
+_DELETION_DIRECTORY = ".deleting"
 
 
 class DocumentStorageError(ValueError):
     """A storage path does not meet the service's containment rules."""
+
+
+class DocumentDeletionPendingError(DocumentStorageError):
+    """The staged file is still awaiting deletion or recovery."""
 
 
 class StoredDocument(TypedDict):
@@ -131,18 +136,93 @@ def store_document(
     }
 
 
-def delete_document(
-    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY
-) -> bool:
-    """Delete a generated storage path. Return False if the file is absent."""
+def _document_location(file_path: str, upload_directory: Path) -> Path:
     if not _STORAGE_PATH.fullmatch(file_path):
         raise DocumentStorageError("Invalid document storage path.")
-
     root = _upload_root(upload_directory)
     target = root / file_path
+    _check_directory(root)
+    _check_directory(target.parent)
+    return target
+
+
+def _staged_location(target: Path, *, create: bool = False) -> Path:
+    staging = target.parent / _DELETION_DIRECTORY
+    if create:
+        _ensure_directory(staging)
+    else:
+        _check_directory(staging)
+    return staging / target.name
+
+
+def open_document(
+    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY
+) -> BinaryIO:
+    """Open a regular upload for streaming. The caller must close the file."""
+    target = _document_location(file_path, upload_directory)
+    _check_path_type(target, directory=False)
+    descriptor = os.open(
+        target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
-        _check_directory(root)
-        _check_directory(target.parent)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise DocumentStorageError("Unsafe document storage path.")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _require_no_staged_file(target: Path) -> None:
+    try:
+        _check_path_type(_staged_location(target), directory=False)
+    except FileNotFoundError:
+        return
+    raise DocumentDeletionPendingError("Document deletion is pending.")
+
+
+def stage_document_deletion(
+    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY
+) -> bool:
+    """Move an upload aside before deleting its row, preserving it for rollback."""
+    try:
+        target = _document_location(file_path, upload_directory)
+    except FileNotFoundError:
+        return False
+
+    _require_no_staged_file(target)
+    try:
+        _check_path_type(target, directory=False)
+        target.rename(_staged_location(target, create=True))
+    except FileNotFoundError:
+        # Another caller may have moved the file between the check and rename.
+        _require_no_staged_file(target)
+        return False
+    return True
+
+
+def restore_staged_document(
+    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY
+) -> None:
+    target = _document_location(file_path, upload_directory)
+    staged = _staged_location(target)
+    _check_path_type(staged, directory=False)
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        staged.rename(target)
+    else:
+        raise DocumentStorageError("Document cannot be restored over an existing path.")
+
+
+def delete_document(
+    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY, staged: bool = False
+) -> bool:
+    """Delete a regular upload or its staged copy. Return False if absent."""
+    try:
+        target = _document_location(file_path, upload_directory)
+        if staged:
+            target = _staged_location(target)
         _check_path_type(target, directory=False)
         target.unlink()
     except FileNotFoundError:

@@ -108,6 +108,21 @@ def test_allowed_cors_origin_receives_cors_headers():
     assert "access-control-allow-credentials" not in response.headers
 
 
+def test_allowed_frontend_can_preflight_document_deletion():
+    with TestClient(make_probe_app(origins=["http://localhost:5173"])) as client:
+        response = client.options(
+            "/businesses/1/documents/1",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+    assert response.status_code == 200
+    assert "DELETE" in response.headers["access-control-allow-methods"]
+    assert "access-control-allow-credentials" not in response.headers
+
+
 def test_rejected_cors_origin_does_not_receive_allow_origin():
     app = make_probe_app(origins=["https://frontend.example.test"])
     with TestClient(app) as client:

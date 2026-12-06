@@ -34,6 +34,11 @@ from backend.app.http_security import (
     validate_max_request_body_bytes,
 )
 from backend.app.models import Base, Business, Transaction, User
+from backend.app.routers.documents import (
+    DOCUMENT_UPLOAD_PATH,
+    MAX_DOCUMENT_REQUEST_BYTES,
+    create_document_router,
+)
 from backend.app.schemas import (
     BusinessCreateResponse,
     BusinessListResponse,
@@ -151,7 +156,11 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="KhataBridge API", lifespan=lifespan)
-app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+app.add_middleware(
+    RequestBodyLimitMiddleware,
+    max_bytes=MAX_REQUEST_BODY_BYTES,
+    multipart_post_limits={DOCUMENT_UPLOAD_PATH: MAX_DOCUMENT_REQUEST_BYTES},
+)
 configure_cors(app, CORS_ALLOWED_ORIGINS, CORS_ALLOW_CREDENTIALS)
 app.add_middleware(SecurityHeadersMiddleware)
 
@@ -538,6 +547,9 @@ def get_owned_business(
             status_code=status.HTTP_404_NOT_FOUND, detail="Business not found"
         )
     return business
+
+
+app.include_router(create_document_router(get_db, get_owned_business))
 
 
 @app.post(

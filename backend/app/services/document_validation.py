@@ -20,6 +20,14 @@ class DocumentValidationError(ValueError):
     """The supplied document does not meet the upload requirements."""
 
 
+class DocumentFormatError(DocumentValidationError):
+    """The format is unsupported or does not match the declared extension."""
+
+
+class DocumentTooLargeError(DocumentValidationError):
+    """The document exceeds the file size limit."""
+
+
 def validate_filename(filename: str) -> tuple[str, str]:
     """Return a normalized label and its lowercase extension, without the dot."""
     name = unicodedata.normalize("NFC", filename)
@@ -42,7 +50,7 @@ def validate_filename(filename: str) -> tuple[str, str]:
 
     file_type = PurePath(name).suffix[1:].lower()
     if file_type not in _SIGNATURES:
-        raise DocumentValidationError("Document extension must be PDF, JPG, JPEG, or PNG.")
+        raise DocumentFormatError("Document extension must be PDF, JPG, JPEG, or PNG.")
     return name, file_type
 
 
@@ -52,4 +60,4 @@ def validate_signature(file_type: str, header: bytes) -> None:
         raise DocumentValidationError("Document is empty.")
     signature = _SIGNATURES.get(file_type)
     if signature is None or not header.startswith(signature):
-        raise DocumentValidationError("Document content does not match its extension.")
+        raise DocumentFormatError("Document content does not match its extension.")

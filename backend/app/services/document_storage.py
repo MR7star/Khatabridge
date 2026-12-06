@@ -9,7 +9,7 @@ from uuid import uuid4
 from .document_validation import (
     MAX_DOCUMENT_BYTES,
     SIGNATURE_BYTES,
-    DocumentValidationError,
+    DocumentTooLargeError,
     validate_filename,
     validate_signature,
 )
@@ -105,7 +105,7 @@ def store_document(
             ):
                 file_size += len(chunk)
                 if file_size > MAX_DOCUMENT_BYTES:
-                    raise DocumentValidationError("Document exceeds the 10 MiB limit.")
+                    raise DocumentTooLargeError("Document exceeds the 10 MiB limit.")
                 temporary.write(chunk)
 
         _check_directory(root)

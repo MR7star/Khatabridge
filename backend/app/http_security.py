@@ -2,6 +2,8 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import compile_path
+from starlette._utils import get_route_path
 
 
 DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576
@@ -98,15 +100,34 @@ async def _send_error(send, status_code: int, detail: str) -> None:
 class RequestBodyLimitMiddleware:
     """Buffer at most the configured limit and reject larger bodies before parsing."""
 
-    def __init__(self, app, max_bytes: int):
+    def __init__(
+        self, app, max_bytes: int, *, multipart_post_limits: dict[str, int] | None = None
+    ):
         self.app = app
         self.max_bytes = max_bytes
+        self.multipart_post_limits = [
+            (compile_path(path)[0], limit)
+            for path, limit in (multipart_post_limits or {}).items()
+        ]
+
+    def _request_limit(self, scope) -> int:
+        if scope["method"] == "POST" and any(
+            name.lower() == b"content-type"
+            and value.partition(b";")[0].strip().lower() == b"multipart/form-data"
+            for name, value in scope.get("headers", [])
+        ):
+            path = get_route_path(scope)
+            for pattern, limit in self.multipart_post_limits:
+                if pattern.fullmatch(path):
+                    return limit
+        return self.max_bytes
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        max_bytes = self._request_limit(scope)
         content_lengths = [
             value
             for name, value in scope.get("headers", [])
@@ -124,7 +145,7 @@ class RequestBodyLimitMiddleware:
             if declared_length < 0:
                 await _send_error(send, 400, "Invalid Content-Length")
                 return
-            if declared_length > self.max_bytes:
+            if declared_length > max_bytes:
                 await _send_error(send, 413, "Request body too large")
                 return
 
@@ -141,7 +162,7 @@ class RequestBodyLimitMiddleware:
                 continue
 
             chunk = message.get("body", b"")
-            if body_size + len(chunk) > self.max_bytes:
+            if body_size + len(chunk) > max_bytes:
                 await _send_error(send, 413, "Request body too large")
                 return
             buffered_body.extend(chunk)

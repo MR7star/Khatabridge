@@ -231,6 +231,24 @@ Errors: `401`, `413`, `422`, `500`.
 
 Read an owned profile with `GET /businesses/{business_id}`. Success `200` is `{"business":{"id":7,"business_name":"Corner Shop","owner_name":"Asha","business_type":"Retail","monthly_revenue":"12000.0000"}}`. Errors: `401` missing/invalid token, `404` absent or non-owned business.
 
+### Document upload
+
+`POST /businesses/{business_id}/documents` requires a bearer token and an owned business. Send one `multipart/form-data` file in the `file` field. The file must be a PDF, JPG, JPEG, or PNG and can be at most 10 MiB (10,485,760 bytes).
+
+```powershell
+curl.exe -H "Authorization: Bearer $token" -F "file=@receipt.pdf" http://127.0.0.1:8000/businesses/7/documents
+```
+
+Successful uploads return `201 Created` with public metadata:
+
+```json
+{"document":{"id":14,"business_id":7,"original_filename":"receipt.pdf","file_type":"pdf","file_size":18452,"processing_status":"uploaded","created_at":"2026-12-06T10:30:00Z"}}
+```
+
+The upload body limit is 10 MiB plus 64 KiB. The allowance covers multipart boundaries, filename encoding, and part headers for one file. Other routes keep the configured `MAX_REQUEST_BODY_BYTES` limit (1 MiB by default). Files are held in private storage, and file signatures are checked as a preliminary format check.
+
+Errors include `400` for empty files or unsafe filenames, `401` for invalid or missing authentication, `404` for absent or non-owned businesses, `413` for excessive size, `415` for an unsupported format or signature mismatch, `422` for a missing or malformed upload field, and generic `500` for storage or database failures.
+
 ### Transactions
 
 Create a transaction for an owned business:

@@ -101,6 +101,22 @@ class TransactionCreateResponse(BaseModel):
     transaction: TransactionResponse
 
 
+class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    business_id: int
+    original_filename: str
+    file_type: Literal["pdf", "jpg", "jpeg", "png"]
+    file_size: int
+    processing_status: Literal["uploaded"]
+    created_at: datetime
+
+
+class DocumentUploadResponse(BaseModel):
+    document: DocumentResponse
+
+
 ItemT = TypeVar("ItemT")
 
 

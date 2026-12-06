@@ -29,6 +29,10 @@ class DocumentDeletionPendingError(DocumentStorageError):
     """The staged file is still awaiting deletion or recovery."""
 
 
+class DocumentFileBusyError(DocumentStorageError):
+    """The filesystem cannot move an open document right now."""
+
+
 class StoredDocument(TypedDict):
     business_id: int
     original_filename: str
@@ -137,13 +141,29 @@ def store_document(
 
 
 def _document_location(file_path: str, upload_directory: Path) -> Path:
-    if not _STORAGE_PATH.fullmatch(file_path):
+    if not is_document_storage_path(file_path):
         raise DocumentStorageError("Invalid document storage path.")
     root = _upload_root(upload_directory)
     target = root / file_path
     _check_directory(root)
     _check_directory(target.parent)
     return target
+
+
+def is_document_storage_path(file_path: str) -> bool:
+    return _STORAGE_PATH.fullmatch(file_path) is not None
+
+
+def validate_document_reference(
+    file_path: str, business_id: int, stored_filename: str, file_type: str
+) -> str:
+    if (
+        not is_document_storage_path(file_path)
+        or file_path != f"{business_id}/{stored_filename}"
+        or not stored_filename.endswith(f".{file_type}")
+    ):
+        raise DocumentStorageError("Invalid document storage metadata.")
+    return file_path
 
 
 def _staged_location(target: Path, *, create: bool = False) -> Path:
@@ -156,7 +176,10 @@ def _staged_location(target: Path, *, create: bool = False) -> Path:
 
 
 def open_document(
-    file_path: str, *, upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY
+    file_path: str,
+    *,
+    upload_directory: Path = DEFAULT_UPLOAD_DIRECTORY,
+    expected_size: int | None = None,
 ) -> BinaryIO:
     """Open a regular upload for streaming. The caller must close the file."""
     target = _document_location(file_path, upload_directory)
@@ -165,8 +188,11 @@ def open_document(
         target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     )
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
             raise DocumentStorageError("Unsafe document storage path.")
+        if expected_size is not None and info.st_size != expected_size:
+            raise DocumentStorageError("Stored document size does not match its metadata.")
         return os.fdopen(descriptor, "rb")
     except BaseException:
         os.close(descriptor)
@@ -198,6 +224,10 @@ def stage_document_deletion(
         # Another caller may have moved the file between the check and rename.
         _require_no_staged_file(target)
         return False
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in {32, 33}:
+            raise DocumentFileBusyError("Document file is busy.") from None
+        raise
     return True
 
 

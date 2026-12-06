@@ -245,13 +245,17 @@ Successful uploads return `201 Created` with public metadata:
 {"document":{"id":14,"business_id":7,"original_filename":"receipt.pdf","file_type":"pdf","file_size":18452,"processing_status":"uploaded","created_at":"2026-12-06T10:30:00Z"}}
 ```
 
-The upload body limit is 10 MiB plus 64 KiB. The allowance covers multipart boundaries, filename encoding, and part headers for one file. Other routes keep the configured `MAX_REQUEST_BODY_BYTES` limit (1 MiB by default). Files are held in private storage, and file signatures are checked as a preliminary format check.
+The upload body limit is 10 MiB plus 64 KiB. The file itself is limited to 10 MiB, and multipart headers, boundaries, and other framing are limited to 64 KiB even for smaller files. Other routes keep the configured `MAX_REQUEST_BODY_BYTES` limit (1 MiB by default).
+
+Uploads stream into temporary files and are published under generated filenames in private `backend/uploads/` business directories. PostgreSQL stores the metadata and the relative storage reference. File extensions and signatures are checked before storage. These preliminary format checks cannot detect malware or prove a document is safe to open.
 
 Errors include `400` for empty files or unsafe filenames, `401` for invalid or missing authentication, `404` for absent or non-owned businesses, `413` for excessive size, `415` for an unsupported format or signature mismatch, `422` for a missing or malformed upload field, and generic `500` for storage or database failures.
 
 ### Document management
 
 Every route requires `Authorization: Bearer <access_token>`. You must own the business, and the document ID must belong to that business. Metadata responses exclude the storage filename, internal path, and extracted text.
+
+Register and sign in, create a business, then upload a document to that business. Use the list or upload response to get the document ID. You can retrieve its metadata, download the original bytes, and delete it when it is no longer needed. After deletion commits, the metadata and download endpoints return `404`.
 
 | Method and path | Success |
 |---|---|
@@ -276,9 +280,23 @@ curl.exe -H "Authorization: Bearer $token" -o receipt.pdf http://127.0.0.1:8000/
 curl.exe -X DELETE -H "Authorization: Bearer $token" http://127.0.0.1:8000/businesses/7/documents/14
 ```
 
-Downloads use the stored format's media type, an encoded attachment filename, and `Cache-Control: private, no-store`. They return `404` if the file is missing. Other errors include `401` for missing or invalid authentication, `404` for an unavailable business or document, `409` when deletion conflicts with processing or a pending deletion, `422` for invalid route or filter parameters, and generic `500` responses for storage or database failures.
+Downloads use the stored format's media type, an encoded attachment filename, and `Cache-Control: private, no-store`. The API checks the file's size against its metadata before streaming. Allowed frontend origins can read `Content-Disposition`. Downloads return `404` if the file is missing. Other errors include `401` for missing or invalid authentication, `404` for an unavailable business or document, `409` when deletion conflicts with processing, another deletion, or an active file handle, `422` for invalid route or filter parameters, and generic `500` responses for storage or database failures before deletion commits.
 
-Deletion locks the document row in PostgreSQL, stages the file in private storage, deletes and commits the metadata, then removes the staged file. If the file was already absent, the metadata can still be deleted. If the database write fails, the API attempts to restore the staged file and roll back. If final file removal fails after commit, the API returns `500` and the staged file remains private for operator cleanup. A process crash or ambiguous commit result can require manually reconciling staged files against database rows. Keep the upload directory writable only by the application account and trusted operators.
+Deletion locks the document row in PostgreSQL, stages the file in private storage, deletes and commits the metadata, then removes the staged file. If the file was already absent, the metadata can still be deleted. If the database write fails, the API attempts to restore the staged file and roll back. After a successful commit the API returns `204`, even if final removal of the private staged file fails. The failure emits an error log for operator review. On Windows, if an active download prevents the file from moving, the API returns `409` and leaves the row and file available for a later retry. A process crash, failed restoration, or ambiguous database commit can require reconciliation. Keep the upload directory writable only by the application account and trusted operators.
+
+#### Read-only storage reconciliation
+
+Call `reconcile_document_storage(db)` from `backend.app.services.document_reconciliation` in an operator context with a SQLAlchemy session. The report identifies missing files, files without matching rows, temporary files older than one hour by default, staged deletions, and unsafe paths. It reads metadata and directory entries without opening document contents, changing rows, following links, or deleting files. Treat findings as candidates for review. Pause uploads and deletions before running to get a stable view, and keep the report private.
+
+#### PostgreSQL document integration tests
+
+Provision the dedicated `khatabridge_test` database and set `TEST_DATABASE_URL` in the shell to its `postgresql+psycopg` URL. Its test role needs permission to create a schema in that database. Run from the project root:
+
+```powershell
+python -m pytest -q tests/test_document_postgresql.py
+```
+
+The tests verify the server-reported database name on each connection and use Alembic to upgrade a new isolated schema. Only that temporary schema is removed during teardown. An unavailable configured database fails setup. With `TEST_DATABASE_URL` unset, the database-dependent PostgreSQL cases are skipped and the ordinary suite uses temporary SQLite fixtures.
 
 Documents can be managed through the API. The project has no public document sharing or automatic extraction. A future business deletion flow will need to clean up physical files because database cascades only remove document rows.
 

@@ -198,6 +198,7 @@ def test_download_streams_original_file_with_private_attachment_headers(
     assert "\r" not in disposition and "\n" not in disposition
     assert unquote(disposition.split("filename*=UTF-8''")[1]) == name
     assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["content-length"] == str(len(contents))
     assert response.headers["x-content-type-options"] == "nosniff"
     assert opened and opened[0].closed
 
@@ -334,6 +335,34 @@ def test_filesystem_failure_before_commit_leaves_file_and_row_intact(
     assert client.get(path).status_code == 200
 
 
+def test_failed_restore_keeps_private_staging_and_logs_without_details(
+    client, collection, uploads, test_db_session_factory, monkeypatch, caplog,
+):
+    from backend.app.services.document_reconciliation import reconcile_document_storage
+
+    document_id = upload(client, collection)["id"]
+    target = get_file(test_db_session_factory, uploads, document_id)
+    path = f"{collection}/{document_id}"
+
+    def fail_commit(_session):
+        raise SQLAlchemyError("Private SQL details")
+
+    def fail_restore(*_args, **_kwargs):
+        raise OSError("Private restore details")
+
+    monkeypatch.setattr(test_db_session_factory.class_, "commit", fail_commit)
+    monkeypatch.setattr(document_storage, "restore_staged_document", fail_restore)
+    assert client.delete(path).status_code == 500
+    assert client.get(path).status_code == 200
+    assert client.get(f"{path}/download").status_code == 404
+    with test_db_session_factory() as db:
+        report = reconcile_document_storage(db, upload_directory=uploads)
+    assert [item.document_id for item in report.missing_files] == [document_id]
+    assert [item.document_id for item in report.staged_deletions] == [document_id]
+    assert "file restoration failed" in caplog.text
+    assert "Private restore details" not in caplog.text
+
+
 def test_cleanup_failure_after_commit_leaves_file_private_and_logs_without_details(
     client, collection, uploads, test_db_session_factory, monkeypatch, caplog,
 ):
@@ -346,13 +375,39 @@ def test_cleanup_failure_after_commit_leaves_file_private_and_logs_without_detai
 
     monkeypatch.setattr(document_storage, "delete_document", fail_unlink)
     response = client.delete(path)
-    assert response.status_code == 500
-    assert response.json() == {"detail": "An unexpected document management error occurred."}
+    assert response.status_code == 204 and response.content == b""
     assert client.get(f"{path}/download").status_code == 404
     assert not target.exists()
     assert (target.parent / ".deleting" / target.name).read_bytes() == PDF
     assert "staging cleanup failed" in caplog.text
     assert "Private cleanup details" not in caplog.text
+
+
+def test_download_rejects_size_mismatch_before_sending_the_file(
+    client, collection, uploads, test_db_session_factory,
+):
+    document_id = upload(client, collection)["id"]
+    get_file(test_db_session_factory, uploads, document_id).write_bytes(PDF[:-1])
+    response = client.get(f"{collection}/{document_id}/download")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "An unexpected document management error occurred."}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file-sharing semantics")
+def test_open_document_blocks_windows_deletion_until_download_closes(
+    client, collection, uploads, test_db_session_factory,
+):
+    document_id = upload(client, collection)["id"]
+    path = f"{collection}/{document_id}"
+    target = get_file(test_db_session_factory, uploads, document_id)
+    with document_storage.open_document(target.relative_to(uploads).as_posix(),
+                                        upload_directory=uploads) as file:
+        response = client.delete(path)
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Document file is busy. Retry deletion."
+        assert file.read() == PDF
+        assert client.get(path).status_code == 200
+    assert client.delete(path).status_code == 204
 
 
 def test_overlapping_sqlite_deletions_cannot_remove_a_staged_file_twice(

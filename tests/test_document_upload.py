@@ -267,6 +267,34 @@ def test_global_body_limit_still_applies_to_unrelated_and_nonmultipart_requests(
     assert client.post(upload_path, content=body).status_code == 413
 
 
+@pytest.mark.parametrize("padding_location", ["header", "epilogue"])
+def test_excessive_multipart_overhead_is_rejected_even_with_a_small_file(
+    client, upload_path, uploads, test_db_session_factory, multipart_files, padding_location,
+):
+    body = multipart_body(PDF)
+    padding = b"a" * (64 * 1024 + 1)
+    if padding_location == "header":
+        body = body.replace(b"\r\n\r\n", b"\r\nX-Padding: " + padding + b"\r\n\r\n", 1)
+    else:
+        body += padding
+    response = client.post(upload_path, headers=multipart_headers(), content=body)
+    if padding_location == "header":
+        # The multipart parser may reject a malformed long header earlier.
+        assert response.status_code in {413, 422}
+    else:
+        assert response.status_code == 413
+        assert response.json() == {"detail": "Multipart overhead exceeds the 64 KiB limit."}
+    assert all(file.closed for file in multipart_files)
+    assert_no_documents(uploads, test_db_session_factory)
+
+
+def test_duplicate_content_types_do_not_receive_the_upload_request_budget(client, upload_path):
+    headers = [*multipart_headers().items(), ("Content-Type", "application/json")]
+    assert client.post(upload_path, headers=headers, content=multipart_body(PDF)).status_code == 422
+    large_body = multipart_body(sized_pdf(1024 * 1024 + 1))
+    assert client.post(upload_path, headers=headers, content=large_body).status_code == 413
+
+
 def test_database_commit_failure_rolls_back_and_deletes_the_stored_file(
     client, upload_path, uploads, test_db_session_factory, multipart_files, monkeypatch,
 ):

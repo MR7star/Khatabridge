@@ -43,6 +43,7 @@ DOCUMENT_PATH = f"{DOCUMENT_UPLOAD_PATH}/{{document_id}}"
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 MAX_DOCUMENT_REQUEST_BYTES = MAX_DOCUMENT_BYTES + MULTIPART_OVERHEAD_BYTES
 INVALID_UPLOAD = "Provide exactly one document in the multipart file field."
+OVERHEAD_EXCEEDED = "Multipart overhead exceeds the 64 KiB limit."
 UPLOAD_FAILED = "An unexpected document upload error occurred."
 MANAGEMENT_FAILED = "An unexpected document management error occurred."
 DOCUMENT_NOT_FOUND = "Document not found"
@@ -59,9 +60,15 @@ def get_upload_directory() -> Path:
     return document_storage.DEFAULT_UPLOAD_DIRECTORY
 
 
+class MultipartOverheadError(MultiPartException):
+    pass
+
+
 class SingleDocumentParser(MultiPartParser):
     def __init__(self, request: Request):
         self.finished = False
+        self.body_bytes = 0
+        self.header_bytes = 0
         super().__init__(
             request.headers, self._complete_stream(request), max_files=1, max_fields=0
         )
@@ -69,8 +76,22 @@ class SingleDocumentParser(MultiPartParser):
     def on_end(self) -> None:
         self.finished = True
 
+    def _count_header_bytes(self, size: int) -> None:
+        self.header_bytes += size
+        if self.header_bytes > MULTIPART_OVERHEAD_BYTES:
+            raise MultipartOverheadError(OVERHEAD_EXCEEDED)
+
+    def on_header_field(self, data: bytes, start: int, end: int) -> None:
+        self._count_header_bytes(end - start)
+        super().on_header_field(data, start, end)
+
+    def on_header_value(self, data: bytes, start: int, end: int) -> None:
+        self._count_header_bytes(end - start)
+        super().on_header_value(data, start, end)
+
     async def _complete_stream(self, request: Request):
         async for chunk in request.stream():
+            self.body_bytes += len(chunk)
             for start in range(0, len(chunk), MULTIPART_OVERHEAD_BYTES):
                 yield chunk[start : start + MULTIPART_OVERHEAD_BYTES]
         # Raise inside the parser's read loop so it closes any partial file.
@@ -79,16 +100,27 @@ class SingleDocumentParser(MultiPartParser):
 
 
 async def parse_upload(request: Request):
-    media_type, options = parse_options_header(request.headers.get("content-type"))
+    content_types = request.headers.getlist("content-type")
+    if len(content_types) != 1:
+        raise HTTPException(422, detail=INVALID_UPLOAD)
+    media_type, options = parse_options_header(content_types[0])
     boundary = options.get(b"boundary", b"")
     if media_type != b"multipart/form-data" or not 1 <= len(boundary) <= 70:
         raise HTTPException(422, detail=INVALID_UPLOAD)
     try:
-        return await SingleDocumentParser(request).parse()
+        parser = SingleDocumentParser(request)
+        form = await parser.parse()
+    except MultipartOverheadError:
+        raise HTTPException(413, detail=OVERHEAD_EXCEEDED) from None
     except (MultiPartException, FormParserError, ClientDisconnect):
         raise HTTPException(422, detail=INVALID_UPLOAD) from None
     except OSError:
         raise HTTPException(500, detail=UPLOAD_FAILED) from None
+    file = form.get("file")
+    if isinstance(file, UploadFile) and parser.body_bytes - (file.size or 0) > MULTIPART_OVERHEAD_BYTES:
+        await form.close()
+        raise HTTPException(413, detail=OVERHEAD_EXCEEDED)
+    return form
 
 
 def persist_upload(
@@ -146,14 +178,9 @@ def get_business_document(
 
 
 def stored_path(document: Document) -> str:
-    expected_path = f"{document.business_id}/{document.stored_filename}"
-    if (
-        document.file_path != expected_path
-        or document.file_type not in DOCUMENT_MEDIA_TYPES
-        or not document.stored_filename.endswith(f".{document.file_type}")
-    ):
-        raise document_storage.DocumentStorageError("Invalid document storage metadata.")
-    return expected_path
+    return document_storage.validate_document_reference(
+        document.file_path, document.business_id, document.stored_filename, document.file_type
+    )
 
 
 class DocumentDownload(StreamingResponse):
@@ -169,6 +196,7 @@ class DocumentDownload(StreamingResponse):
             headers={
                 "Content-Disposition": disposition,
                 "Cache-Control": "private, no-store",
+                "Content-Length": str(document.file_size),
             },
         )
         self.file = file
@@ -194,6 +222,8 @@ def remove_document(db: Session, document: Document, upload_directory: Path) -> 
         )
     except document_storage.DocumentDeletionPendingError:
         raise HTTPException(409, detail="Document deletion is pending.") from None
+    except document_storage.DocumentFileBusyError:
+        raise HTTPException(409, detail="Document file is busy. Retry deletion.") from None
 
     try:
         deleted = db.query(Document).filter(
@@ -225,7 +255,6 @@ def remove_document(db: Session, document: Document, upload_directory: Path) -> 
         except (OSError, document_storage.DocumentStorageError):
             # The row is gone. Leave the inaccessible file staged for cleanup.
             logger.error("Document deletion staging cleanup failed.")
-            raise HTTPException(500, detail=MANAGEMENT_FAILED) from None
 
 
 class DocumentRoute(APIRoute):
@@ -249,7 +278,7 @@ def management_errors(*, conflict: bool = False):
         500: "An unexpected storage or database error occurred.",
     }
     if conflict:
-        descriptions[409] = "Document processing or deletion is in progress."
+        descriptions[409] = "Document processing, a pending deletion, or a busy file prevented deletion."
     return {
         code: {"model": ErrorResponse, "description": description}
         for code, description in descriptions.items()
@@ -388,7 +417,8 @@ def create_document_router(
         document = get_business_document(db, business, document_id)
         try:
             file = document_storage.open_document(
-                stored_path(document), upload_directory=upload_directory
+                stored_path(document), upload_directory=upload_directory,
+                expected_size=document.file_size,
             )
         except FileNotFoundError:
             raise HTTPException(404, detail=DOCUMENT_NOT_FOUND) from None

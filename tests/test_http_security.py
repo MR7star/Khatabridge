@@ -123,6 +123,17 @@ def test_allowed_frontend_can_preflight_document_deletion():
     assert "access-control-allow-credentials" not in response.headers
 
 
+def test_attachment_filename_header_is_exposed_only_to_allowed_origins():
+    allowed = "http://localhost:5173"
+    with TestClient(make_probe_app(origins=[allowed])) as client:
+        response = client.get("/echo", headers={"Origin": allowed})
+        assert response.headers["access-control-allow-origin"] == allowed
+        assert response.headers["access-control-expose-headers"] == "Content-Disposition"
+        denied = client.get("/echo", headers={"Origin": "https://unapproved.example.test"})
+        # Browsers cannot read exposed headers without a matching allow-origin.
+        assert "access-control-allow-origin" not in denied.headers
+
+
 def test_rejected_cors_origin_does_not_receive_allow_origin():
     app = make_probe_app(origins=["https://frontend.example.test"])
     with TestClient(app) as client:

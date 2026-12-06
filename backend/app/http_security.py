@@ -79,6 +79,7 @@ def configure_cors(
             allow_credentials=allow_credentials,
             allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
         )
 
 
@@ -111,11 +112,12 @@ class RequestBodyLimitMiddleware:
         ]
 
     def _request_limit(self, scope) -> int:
-        if scope["method"] == "POST" and any(
-            name.lower() == b"content-type"
-            and value.partition(b";")[0].strip().lower() == b"multipart/form-data"
+        content_types = [
+            value.partition(b";")[0].strip().lower()
             for name, value in scope.get("headers", [])
-        ):
+            if name.lower() == b"content-type"
+        ]
+        if scope["method"] == "POST" and content_types == [b"multipart/form-data"]:
             path = get_route_path(scope)
             for pattern, limit in self.multipart_post_limits:
                 if pattern.fullmatch(path):

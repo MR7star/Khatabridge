@@ -14,6 +14,7 @@ KhataBridge helps structure basic business and transaction records so owners can
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
 - [API reference](#api-reference)
+- [Document text extraction design](#document-text-extraction-design)
 - [Database design](#database-design)
 - [Security](#security)
 - [Testing](#testing)
@@ -41,6 +42,7 @@ KhataBridge provides backend APIs for account identity, business profiles, manua
 - Redis-backed shared rate limits for login and registration.
 - Liveness and PostgreSQL/Redis readiness checks.
 - Request body size limits, configurable CORS, and baseline security headers.
+- Private document storage and service contracts for future text extraction.
 
 ### Planned or not implemented
 
@@ -352,6 +354,64 @@ Example empty business summary: `{"total_income":"0.0000","total_expenses":"0.00
 ### Monetary precision
 
 Transaction amounts are stored in PostgreSQL `NUMERIC(18,4)` and calculations use Python `Decimal`. API transaction and summary monetary values are strings such as `"0.3000"`. `Business.monthly_revenue` remains a Float field and has different precision characteristics; see [Database design](#database-design).
+
+## Document text extraction design
+
+Stage 4.2.1 adds an internal extraction package at `backend/app/services/extraction/`. The package uses Python types and the existing storage service. It works independently of the API and ORM. Synthetic adapters exercise the contracts. Real PDF extraction, OCR, rendering, model calls, and job scheduling remain planned.
+
+### Engine contract and results
+
+- `ExtractionInput.from_storage(...)` opens a persisted storage reference with the existing path, business, and size checks, verifies its format signature, and closes the stream on exit. An engine borrows the seekable binary stream. JPG and JPEG map to the same engine format.
+- `ExtractionEngine` declares a stable `name`, `supported_formats`, an `is_available(configuration)` check, and `extract(document, configuration)`. Adapters return an `ExtractionResult` or raise a typed `ExtractionError` with a stable code and a fixed, safe message.
+- `ExtractionEngineRegistry` rejects duplicate names. It picks an available engine that supports the format, preferring higher priority and then alphabetical engine name. Explicit selection never falls back to another engine. Registered format support and current engine availability are separate checks.
+- `ExtractionResult` has ordered, one-based page results with text and per-page methods. It derives the combined text, page count, and overall method from the pages. Different page methods produce `mixed`. Each page and the document may have a confidence score in the range 0–1 when the engine supplies a meaningful score. Missing confidence stays `None`, and warnings use fixed codes.
+
+For example, a synthetic two-page result can contain page 1 with `native_text` and page 2 with `ocr`, giving the whole document `method=mixed`, `page_count=2`, and `confidence=None`. Text and the underlying file handle are excluded from default object representations. Keep result objects and input streams out of diagnostic serialization.
+
+### Configuration
+
+Pass an `ExtractionConfiguration` instance to an adapter. These values are validated at construction with lower and upper bounds. Each numeric setting must be an integer. The configuration does not load environment variables or enforce engine resource use by itself.
+
+| Setting | Default | Accepted range or format |
+|---|---:|---|
+| `max_pdf_pages` | 50 | 1–500 pages |
+| `max_image_width` | 10,000 | 1–20,000 pixels |
+| `max_image_height` | 10,000 | 1–20,000 pixels |
+| `max_image_pixels` | 25,000,000 | 1–100,000,000 decoded pixels |
+| `max_text_characters` | 500,000 | 1–5,000,000 characters |
+| `max_duration_seconds` | 120 | 1–600 seconds |
+| `pdf_render_dpi` | 200 | 72–600 DPI |
+| `ocr_language` | `eng` | Three lowercase letters. `eng` means English. |
+| `max_concurrent_jobs` | 2 | 1–16 jobs |
+
+The defaults are initial safeguards for modest financial documents. Dimension and pixel limits are separate because a square image can exceed the pixel limit while meeting both dimension limits. A 25-million-pixel RGBA buffer alone is about 100 MB before parser or OCR overhead. The future worker should bound memory independently and reevaluate the 200 DPI and two-job defaults with measurements.
+
+### Processing lifecycle
+
+The document model already supports `uploaded → processing → completed` and `uploaded → processing → failed`. A controlled retry can claim a `failed` document again. The current API uploads in the `uploaded` state and blocks deletion while a document is marked `processing`. The extraction package does not update status or persist text.
+
+Future orchestration should authorize the request, then claim the document with a short transaction that updates it only from an allowed state. A unique attempt or lease token prevents stale workers from overwriting a newer attempt. Release the database lock before extraction. In a new transaction, save validated text and mark the row `completed` only if the worker still owns the active attempt. A failure should clear any partial output and record a safe error code. A bounded retry policy should distinguish retryable failures from invalid files.
+
+Reliable recovery needs durable processing metadata. The current schema has no attempt identity, lease expiry or heartbeat, attempt count, or failure code. A future migration can add these fields or introduce a separate jobs table. That would let an operator or worker recover expired jobs and prevent late workers from publishing results.
+
+### Technology evaluation
+
+The development host is Windows 11 x64 with CPython 3.12.5. The table reflects upstream documentation for candidate dependencies. Installability, accuracy, and resource use were not measured in this stage.
+
+| Candidate | Documented capabilities and licensing | KhataBridge assessment |
+|---|---|---|
+| PyMuPDF | Native text extraction and page rendering, with Windows x64 wheels compatible with Python 3.12. PyMuPDF and MuPDF are offered under AGPL or a commercial agreement. Artifex describes source disclosure obligations for server-based AGPL integration. [Installation](https://pymupdf.readthedocs.io/en/latest/installation.html) · [Tutorial](https://pymupdf.readthedocs.io/en/latest/tutorial.html) · [Artifex licensing](https://artifex.com/licensing) | Keep it out of the default stack until the intended hosting and distribution model has an approved licensing path. For proprietary deployment, evaluate commercial terms with Artifex before adopting it. |
+| pypdf | BSD 3-Clause Python library requiring Python 3.10 or later. It reads embedded text and does not OCR scans or provide a page renderer. Its documentation warns that expanded PDF content streams can be memory intensive. [Installation](https://pypdf.readthedocs.io/en/stable/user/installation.html) · [Text extraction](https://pypdf.readthedocs.io/en/stable/user/extract-text.html) · [License](https://github.com/py-pdf/pypdf/blob/main/LICENSE) | First candidate for local native text extraction in a memory-limited process. |
+| pypdfium2 | PDFium bindings for CPython 3.8 or later, with prebuilt Windows x64 packages. The wrapper offers Apache 2.0 or BSD 3-Clause terms, with separate BSD-style PDFium and bundled third-party license notices. [Platforms](https://pypdfium2-team.github.io/pypdfium2/platforms.html) · [CPython support](https://github.com/pypdfium2-team) · [Upstream README](https://github.com/pypdfium2-team/pypdfium2) | Candidate for rendering selected scanned pages. Review notices for the exact build and bound raster memory. |
+| Tesseract and pytesseract | Apache 2.0 projects. The wrapper declares Python 3.9 or later and needs a separate OCR executable plus language data. The Tesseract project documents third-party Windows installers and language data for English and Indian languages such as Hindi and Tamil. Its FAQ describes weak handwriting performance. [Tesseract](https://github.com/tesseract-ocr/tesseract) · [Windows installation](https://tesseract-ocr.github.io/tessdoc/Installation.html) · [Languages](https://tesseract-ocr.github.io/tessdoc/Data-Files) · [Handwriting FAQ](https://tesseract-ocr.github.io/tessdoc/FAQ#can-i-use-tesseract-for-handwriting-recognition) · [pytesseract metadata](https://github.com/madmaze/pytesseract/blob/master/setup.cfg) | Local baseline for printed receipts. Verify the Windows binary and language packs, then measure latency and quality by script. |
+| Pillow | Local image decoding and preprocessing, Python 3.12 and Windows support, and decompression bomb checks. The source uses MIT-CMU terms. [Python support](https://pillow.readthedocs.io/en/stable/installation/python-support.html) · [Platforms](https://pillow.readthedocs.io/en/stable/installation/platform-support.html) · [Image safety](https://pillow.readthedocs.io/en/stable/reference/Image.html) · [License](https://github.com/python-pillow/Pillow/blob/main/LICENSE) | Useful before OCR. Validate image dimensions and pixels before full decoding. |
+| Advanced OCR and vision-language models | PaddleOCR offers models for scripts including Devanagari, Tamil, and Telugu. [PaddleOCR project](https://github.com/PaddlePaddle/PaddleOCR) | Evaluate local models only after benchmarking printed and handwritten samples, checking code and model weight licenses, and measuring CPU and peak memory. Model output can contain plausible errors and needs review. |
+
+### Extraction security
+
+The current safeguards check storage references and signatures, redact sensitive fields from default object representations, and use fixed error and warning codes. Extraction is internal and does not send documents to external services.
+
+Future engines must treat malformed PDFs, corrupted images, and decompression bombs as normal attack inputs. Enforce page and pixel limits before expensive parsing, rendering, or decoding where possible. Isolate engines with operating-system memory and CPU limits, enforce a wall-clock deadline, cap text incrementally, and bound concurrency across worker processes. A small upload can still expand substantially in memory. Keep financial text private. If it is ever passed to a model, treat document text as untrusted data that cannot authorize tools or override instructions.
 
 ## Database design
 

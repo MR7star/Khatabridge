@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+sqlalchemy
+psycopg[binary]
+alembic
+pwdlib[argon2]
+PyJWT
+redis
+python-multipart
+pypdf==7.3.0

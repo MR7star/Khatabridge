@@ -42,7 +42,7 @@ KhataBridge provides backend APIs for account identity, business profiles, manua
 - Redis-backed shared rate limits for login and registration.
 - Liveness and PostgreSQL/Redis readiness checks.
 - Request body size limits, configurable CORS, and baseline security headers.
-- Private document storage and service contracts for future text extraction.
+- Private document storage and an internal native PDF text extraction engine.
 
 ### Planned or not implemented
 
@@ -115,7 +115,13 @@ Install Python, PostgreSQL, and Redis. Create a PostgreSQL database named `khata
 
 ### Install dependencies
 
-From the project root in Windows PowerShell:
+Install the runtime dependencies from the project root using the active Python environment:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+For development and tests, `requirements-dev.txt` includes those dependencies plus pytest and httpx. To set up a fresh development environment in Windows PowerShell:
 
 ```powershell
 python -m venv .venv
@@ -357,7 +363,7 @@ Transaction amounts are stored in PostgreSQL `NUMERIC(18,4)` and calculations us
 
 ## Document text extraction design
 
-Stage 4.2.1 adds an internal extraction package at `backend/app/services/extraction/`. The package uses Python types and the existing storage service. It works independently of the API and ORM. Synthetic adapters exercise the contracts. Real PDF extraction, OCR, rendering, model calls, and job scheduling remain planned.
+The internal extraction package lives at `backend/app/services/extraction/`. It uses Python types and the existing storage service, independently of the API and ORM. Stage 4.2.2 adds native PDF text extraction. OCR, rendering, model calls, and job scheduling remain planned.
 
 ### Engine contract and results
 
@@ -367,6 +373,27 @@ Stage 4.2.1 adds an internal extraction package at `backend/app/services/extract
 - `ExtractionResult` has ordered, one-based page results with text and per-page methods. It derives the combined text, page count, and overall method from the pages. Different page methods produce `mixed`. Each page and the document may have a confidence score in the range 0–1 when the engine supplies a meaningful score. Missing confidence stays `None`, and warnings use fixed codes.
 
 For example, a synthetic two-page result can contain page 1 with `native_text` and page 2 with `ocr`, giving the whole document `method=mixed`, `page_count=2`, and `confidence=None`. Text and the underlying file handle are excluded from default object representations. Keep result objects and input streams out of diagnostic serialization.
+
+### Native PDF engine
+
+`create_default_registry()` registers `pypdf_native` for PDFs. Select it with `registry.select("pdf", config)` or by engine name. Call `engine.extract(document, config)` inside the `ExtractionInput.from_storage(...)` context. The engine closes the parser's resources and the input context closes the borrowed file. This is an internal service with no extraction endpoint or persistence.
+
+The engine uses [`pypdf==7.3.0`](https://pypi.org/project/pypdf/7.3.0/), which supports Python 3.10 and later and uses the [BSD 3-Clause license](https://github.com/py-pdf/pypdf/blob/7.3.0/LICENSE). The pinned version includes fixes for the reviewed [cross-reference stream](https://github.com/py-pdf/pypdf/security/advisories/GHSA-5chg-c4f3-fw2p), [font mapping](https://github.com/py-pdf/pypdf/security/advisories/GHSA-vxwm-8m4v-3m2w), and [malformed FlateDecode](https://github.com/py-pdf/pypdf/security/advisories/GHSA-jw7q-gvrg-4vj3) resource-use advisories.
+
+The parser reads the native text in page order. Each page keeps pypdf's line breaks, Unicode output, and repeated entries. The result joins pages with two newlines. No extra whitespace, currency, or text normalization is applied. PDF content order can differ from visual reading order, particularly in columns and tables. Text quality depends on the original PDF's font encoding and embedded text layers. The output is not a financial interpretation. [pypdf text extraction behavior](https://pypdf.readthedocs.io/en/stable/user/extract-text.html)
+
+For a digitally generated synthetic ledger, `result.text` is:
+
+```text
+Café Ledger – Test Shop
+Sale €12.50
+Sale €12.50
+Total €25.00
+```
+
+For a file containing both native text and image-only pages, each page retains its number. Pages without usable text receive `no_extractable_text`, and the document receives `partial_text`. Blank output can also indicate an empty page or a font encoding issue. It does not prove a scanned page. An entirely empty or textless PDF raises `EmptyExtractionResultError`. Malformed, truncated, and encrypted PDFs are rejected. The engine never asks for passwords. Parser diagnostics use fixed text, and recognized resource-limit failures return a safe error.
+
+Stage 4.2.4 can render and OCR selected pages that lack usable native text, while preserving the other pages and their native methods. Native results have `confidence=None`. A later engine must leave its confidence unset when it has no meaningful score.
 
 ### Configuration
 
@@ -386,6 +413,8 @@ Pass an `ExtractionConfiguration` instance to an adapter. These values are valid
 
 The defaults are initial safeguards for modest financial documents. Dimension and pixel limits are separate because a square image can exceed the pixel limit while meeting both dimension limits. A 25-million-pixel RGBA buffer alone is about 100 MB before parser or OCR overhead. The future worker should bound memory independently and reevaluate the 200 DPI and two-job defaults with measurements.
 
+The native engine enforces the configured page limit against the parsed page tree, and the cumulative character limit includes the inserted page separators. It checks a monotonic deadline before and after parsing and around each page. Scoped pypdf settings also bound page-tree traversal, restrict selected decoded streams to 16 MiB and per-stream filter work to 32 MiB, and disable the external JBIG2 decoder. A cooperative deadline cannot interrupt a single parser call, and an output limit only applies after pypdf returns the page text. These checks do not cap total process memory or CPU. Enforce hard wall-clock and resource limits in a separate worker process before exposing this engine through an API. [pypdf parser limits](https://pypdf.readthedocs.io/en/7.3.0/user/security.html)
+
 ### Processing lifecycle
 
 The document model already supports `uploaded → processing → completed` and `uploaded → processing → failed`. A controlled retry can claim a `failed` document again. The current API uploads in the `uploaded` state and blocks deletion while a document is marked `processing`. The extraction package does not update status or persist text.
@@ -401,7 +430,7 @@ The development host is Windows 11 x64 with CPython 3.12.5. The table reflects u
 | Candidate | Documented capabilities and licensing | KhataBridge assessment |
 |---|---|---|
 | PyMuPDF | Native text extraction and page rendering, with Windows x64 wheels compatible with Python 3.12. PyMuPDF and MuPDF are offered under AGPL or a commercial agreement. Artifex describes source disclosure obligations for server-based AGPL integration. [Installation](https://pymupdf.readthedocs.io/en/latest/installation.html) · [Tutorial](https://pymupdf.readthedocs.io/en/latest/tutorial.html) · [Artifex licensing](https://artifex.com/licensing) | Keep it out of the default stack until the intended hosting and distribution model has an approved licensing path. For proprietary deployment, evaluate commercial terms with Artifex before adopting it. |
-| pypdf | BSD 3-Clause Python library requiring Python 3.10 or later. It reads embedded text and does not OCR scans or provide a page renderer. Its documentation warns that expanded PDF content streams can be memory intensive. [Installation](https://pypdf.readthedocs.io/en/stable/user/installation.html) · [Text extraction](https://pypdf.readthedocs.io/en/stable/user/extract-text.html) · [License](https://github.com/py-pdf/pypdf/blob/main/LICENSE) | First candidate for local native text extraction in a memory-limited process. |
+| pypdf | BSD 3-Clause Python library requiring Python 3.10 or later. It reads embedded text and does not OCR scans or provide a page renderer. Its documentation warns that expanded PDF content streams can be memory intensive. [Installation](https://pypdf.readthedocs.io/en/stable/user/installation.html) · [Text extraction](https://pypdf.readthedocs.io/en/stable/user/extract-text.html) · [License](https://github.com/py-pdf/pypdf/blob/main/LICENSE) | Selected for local native PDF text extraction. Worker isolation remains planned. |
 | pypdfium2 | PDFium bindings for CPython 3.8 or later, with prebuilt Windows x64 packages. The wrapper offers Apache 2.0 or BSD 3-Clause terms, with separate BSD-style PDFium and bundled third-party license notices. [Platforms](https://pypdfium2-team.github.io/pypdfium2/platforms.html) · [CPython support](https://github.com/pypdfium2-team) · [Upstream README](https://github.com/pypdfium2-team/pypdfium2) | Candidate for rendering selected scanned pages. Review notices for the exact build and bound raster memory. |
 | Tesseract and pytesseract | Apache 2.0 projects. The wrapper declares Python 3.9 or later and needs a separate OCR executable plus language data. The Tesseract project documents third-party Windows installers and language data for English and Indian languages such as Hindi and Tamil. Its FAQ describes weak handwriting performance. [Tesseract](https://github.com/tesseract-ocr/tesseract) · [Windows installation](https://tesseract-ocr.github.io/tessdoc/Installation.html) · [Languages](https://tesseract-ocr.github.io/tessdoc/Data-Files) · [Handwriting FAQ](https://tesseract-ocr.github.io/tessdoc/FAQ#can-i-use-tesseract-for-handwriting-recognition) · [pytesseract metadata](https://github.com/madmaze/pytesseract/blob/master/setup.cfg) | Local baseline for printed receipts. Verify the Windows binary and language packs, then measure latency and quality by script. |
 | Pillow | Local image decoding and preprocessing, Python 3.12 and Windows support, and decompression bomb checks. The source uses MIT-CMU terms. [Python support](https://pillow.readthedocs.io/en/stable/installation/python-support.html) · [Platforms](https://pillow.readthedocs.io/en/stable/installation/platform-support.html) · [Image safety](https://pillow.readthedocs.io/en/stable/reference/Image.html) · [License](https://github.com/python-pillow/Pillow/blob/main/LICENSE) | Useful before OCR. Validate image dimensions and pixels before full decoding. |
@@ -411,7 +440,7 @@ The development host is Windows 11 x64 with CPython 3.12.5. The table reflects u
 
 The current safeguards check storage references and signatures, redact sensitive fields from default object representations, and use fixed error and warning codes. Extraction is internal and does not send documents to external services.
 
-Future engines must treat malformed PDFs, corrupted images, and decompression bombs as normal attack inputs. Enforce page and pixel limits before expensive parsing, rendering, or decoding where possible. Isolate engines with operating-system memory and CPU limits, enforce a wall-clock deadline, cap text incrementally, and bound concurrency across worker processes. A small upload can still expand substantially in memory. Keep financial text private. If it is ever passed to a model, treat document text as untrusted data that cannot authorize tools or override instructions.
+Treat malformed PDFs, corrupted images, and decompression bombs as untrusted inputs. A small upload can still expand substantially in memory. Future rendering and OCR adapters must enforce image dimensions and pixel limits before expensive work where possible. Future orchestration must isolate engines with operating-system resource limits, a hard deadline, and bounded worker concurrency. Keep financial text private. If it is ever passed to a model, treat document text as untrusted data that cannot authorize tools or override instructions.
 
 ## Database design
 

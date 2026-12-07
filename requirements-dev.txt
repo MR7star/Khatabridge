@@ -1,9 +1,3 @@
+-r requirements.txt
 pytest
 httpx
-sqlalchemy
-psycopg[binary]
-alembic
-pwdlib[argon2]
-PyJWT
-redis
-python-multipart

@@ -49,6 +49,8 @@ class ExtractionMethod(StrEnum):
 
 class ExtractionWarning(StrEnum):
     BLANK_PAGE = "blank_page"
+    NO_EXTRACTABLE_TEXT = "no_extractable_text"
+    PARSER_WARNING = "parser_warning"
     PARTIAL_TEXT = "partial_text"
     LOW_CONFIDENCE = "low_confidence"
 

@@ -5,6 +5,7 @@ from .exceptions import (
     UnexpectedExtractionError,
     UnsupportedDocumentFormatError,
 )
+from .pdf_extractor import NativePDFExtractor
 from .types import DocumentFormat, validate_engine_name
 
 
@@ -67,3 +68,10 @@ class ExtractionEngineRegistry:
             if available:
                 return engine
         raise EngineUnavailableError()
+
+
+def create_default_registry() -> ExtractionEngineRegistry:
+    """Build the registry for in-process callers without starting any engines."""
+    registry = ExtractionEngineRegistry()
+    registry.register(NativePDFExtractor())
+    return registry

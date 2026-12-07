@@ -395,6 +395,37 @@ For a file containing both native text and image-only pages, each page retains i
 
 Stage 4.2.4 can render and OCR selected pages that lack usable native text, while preserving the other pages and their native methods. Native results have `confidence=None`. A later engine must leave its confidence unset when it has no meaningful score.
 
+### Local OCR prerequisites on Windows
+
+Image OCR is planned for Stage 4.2.3. The runtime requirements pin [`Pillow==13.0.0`](https://pypi.org/project/pillow/13.0.0/) and [`pytesseract==0.3.13`](https://pypi.org/project/pytesseract/0.3.13/). These packages were verified with Python 3.12.5 and `python -m pip check`. Pillow 13.0.0 is the supported local OCR baseline and fixes the reviewed [JPEG decoder advisory](https://github.com/python-pillow/Pillow/security/advisories/GHSA-8g5g-8vmr-9782). The Python wrapper also requires a separate Tesseract executable and language data.
+
+Use Tesseract 5.5.5 or later, which includes the [5.5.5 security fixes](https://github.com/tesseract-ocr/tesseract/releases/tag/5.5.5). The verified Windows setup uses the official MSYS2 UCRT64 packages: Tesseract `5.5.5-1` and English data `4.1.0-3`. For a new setup, first bring MSYS2 up to date using its [update guide](https://www.msys2.org/docs/updating/). MSYS2 requires full system updates; if an update closes the terminal, reopen it and repeat the update command. Then use the UCRT64 shell to install the [Tesseract package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-tesseract-ocr) and the [English language package](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-tesseract-data-eng):
+
+```sh
+pacman -Suy
+# If MSYS2 closed the terminal during an update, reopen UCRT64 and run pacman -Suy again.
+pacman -S --needed mingw-w64-ucrt-x86_64-tesseract-ocr mingw-w64-ucrt-x86_64-tesseract-data-eng
+tesseract --version
+```
+
+Confirm the reported Tesseract version is 5.5.5 or later before using it with uploaded documents. Language data is versioned separately from the engine. The verified English package supplies `eng.traineddata`.
+
+In PowerShell, configure the current terminal session only. For the standard MSYS2 installation path, add UCRT64's `bin` directory to `PATH` and set the language-data directory. These process-scoped settings are not permanent:
+
+```powershell
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+$env:TESSDATA_PREFIX = 'C:\msys64\ucrt64\share\tessdata'
+Get-Command tesseract.exe
+tesseract --version
+tesseract --list-langs
+python -c "import pytesseract; print(pytesseract.get_tesseract_version()); print(pytesseract.get_languages())"
+python -m pip check
+```
+
+On the verified setup, Tesseract reports Leptonica 1.87.0 and `tesseract --list-langs` lists `eng` and `osd`. Confirm that `eng` appears in both language lists. Keep the executable and language data outside the Git working tree. The session settings also need to be present in whichever shell or launcher starts the future OCR process.
+
+Tesseract, `pytesseract`, and the upstream `tessdata_fast` language pack use Apache 2.0 terms. Current Pillow releases use MIT-CMU terms. Retain the required notices and review the licenses of the binary distribution and bundled libraries before commercial redistribution. [Tesseract license](https://github.com/tesseract-ocr/tesseract/blob/main/LICENSE) · [pytesseract license](https://github.com/madmaze/pytesseract/blob/master/LICENSE) · [Language data license](https://github.com/tesseract-ocr/tessdata_fast/blob/main/LICENSE) · [Pillow license](https://github.com/python-pillow/Pillow/blob/main/LICENSE)
+
 ### Configuration
 
 Pass an `ExtractionConfiguration` instance to an adapter. These values are validated at construction with lower and upper bounds. Each numeric setting must be an integer. The configuration does not load environment variables or enforce engine resource use by itself.

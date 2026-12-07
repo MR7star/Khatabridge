@@ -67,11 +67,21 @@ CORS_ALLOWED_ORIGINS, CORS_ALLOW_CREDENTIALS = parse_cors_configuration(
     os.environ.get("CORS_ALLOW_CREDENTIALS"),
 )
 
+
 def validate_jwt_secret(value: str | None) -> str:
     secret = value.strip() if value else ""
     normalized = re.sub(r"[^a-z0-9]", "", secret.lower())
-    placeholders = ("placeholder", "replace", "example", "changeme", "yoursecret", "password")
-    if len(secret.encode("utf-8")) < 32 or any(marker in normalized for marker in placeholders):
+    placeholders = (
+        "placeholder",
+        "replace",
+        "example",
+        "changeme",
+        "yoursecret",
+        "password",
+    )
+    if len(secret.encode("utf-8")) < 32 or any(
+        marker in normalized for marker in placeholders
+    ):
         raise RuntimeError(
             "JWT_SECRET_KEY must be a non-placeholder secret of at least 32 bytes"
         )
@@ -85,7 +95,9 @@ try:
         os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
     )
 except ValueError as exc:
-    raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer") from exc
+    raise RuntimeError(
+        "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
+    ) from exc
 if ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
     raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer")
 
@@ -285,7 +297,9 @@ DATABASE_ERROR_DETAIL = "An unexpected database error occurred"
 
 
 def is_duplicate_login_identifier_error(error: IntegrityError, db: Session) -> bool:
-    constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    constraint_name = getattr(
+        getattr(error.orig, "diag", None), "constraint_name", None
+    )
     if constraint_name == "uq_users_login_identifier":
         return True
     return (
@@ -381,11 +395,21 @@ def health_ready():
     summary="Register a user",
     description="Creates a user account using an Argon2 password hash; the password and hash are never returned.",
     responses={
-        status.HTTP_409_CONFLICT: error_response("The login identifier is already registered."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The request body failed validation."),
-        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response("The registration rate limit was exceeded."),
-        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+        status.HTTP_409_CONFLICT: error_response(
+            "The login identifier is already registered."
+        ),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "The request body failed validation."
+        ),
+        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response(
+            "The registration rate limit was exceeded."
+        ),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response(
+            "The request body exceeds the configured size limit."
+        ),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "An unexpected database error occurred."
+        ),
     },
 )
 def register(
@@ -447,8 +471,12 @@ def register(
     description="Verifies credentials and returns a short-lived bearer access token.",
     responses={
         status.HTTP_401_UNAUTHORIZED: error_response("Credentials are invalid."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The request body failed validation."),
-        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response("The login rate limit was exceeded."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "The request body failed validation."
+        ),
+        status.HTTP_429_TOO_MANY_REQUESTS: rate_limit_response(
+            "The login rate limit was exceeded."
+        ),
     },
 )
 def login(
@@ -559,10 +587,18 @@ app.include_router(create_document_router(get_db, get_owned_business))
     summary="Create a business profile",
     description="Creates a business owned by the authenticated user. Ownership fields are assigned by the server.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The profile failed validation."),
-        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "The profile failed validation."
+        ),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response(
+            "The request body exceeds the configured size limit."
+        ),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "An unexpected database error occurred."
+        ),
     },
 )
 def create_business(
@@ -583,7 +619,9 @@ def create_business(
     summary="List the current user's businesses",
     description="Returns business profiles owned by the authenticated user, ordered by ID.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
     },
 )
 def list_businesses(
@@ -606,7 +644,9 @@ def list_businesses(
     summary="Get a business profile",
     description="Returns a business profile only when it belongs to the authenticated user.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
     },
 )
@@ -621,11 +661,19 @@ def get_business(business: Business = Depends(get_owned_business)):
     summary="Create a transaction",
     description="Creates an income or expense transaction for a business owned by the authenticated user. Amounts support at most four decimal places.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("The transaction failed validation."),
-        status.HTTP_413_CONTENT_TOO_LARGE: error_response("The request body exceeds the configured size limit."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("An unexpected database error occurred."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "The transaction failed validation."
+        ),
+        status.HTTP_413_CONTENT_TOO_LARGE: error_response(
+            "The request body exceeds the configured size limit."
+        ),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "An unexpected database error occurred."
+        ),
     },
 )
 def create_transaction(
@@ -650,9 +698,13 @@ def create_transaction(
     summary="List business transactions",
     description="Lists a page of transactions for an owned business, newest transaction date first. Category matching is exact after trimming the query value; filtering is applied before pagination.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("A query parameter failed validation."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "A query parameter failed validation."
+        ),
     },
 )
 def list_transactions(
@@ -664,7 +716,10 @@ def list_transactions(
         le=100,
         description="Number of transactions per page (maximum 100).",
     ),
-    category: str | None = Query(default=None, description="Optional exact category filter; surrounding whitespace is trimmed."),
+    category: str | None = Query(
+        default=None,
+        description="Optional exact category filter; surrounding whitespace is trimmed.",
+    ),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
@@ -703,16 +758,28 @@ def list_transactions(
     summary="Get a business financial summary",
     description="Returns Decimal-safe income, expense, net cash flow, and transaction count for an owned business.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("Dates must be valid and start_date must not be later than end_date."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "Dates must be valid and start_date must not be later than end_date."
+        ),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "The summary could not be retrieved."
+        ),
     },
 )
 def business_summary(
     business_id: int,
-    start_date: date | None = Query(default=None, description="Inclusive lower transaction-date bound in YYYY-MM-DD format."),
-    end_date: date | None = Query(default=None, description="Inclusive upper transaction-date bound in YYYY-MM-DD format."),
+    start_date: date | None = Query(
+        default=None,
+        description="Inclusive lower transaction-date bound in YYYY-MM-DD format.",
+    ),
+    end_date: date | None = Query(
+        default=None,
+        description="Inclusive upper transaction-date bound in YYYY-MM-DD format.",
+    ),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
@@ -726,9 +793,13 @@ def business_summary(
         Transaction.business_id == business.id
     )
     if start_date is not None:
-        amounts_by_type = amounts_by_type.filter(Transaction.transaction_date >= start_date)
+        amounts_by_type = amounts_by_type.filter(
+            Transaction.transaction_date >= start_date
+        )
     if end_date is not None:
-        amounts_by_type = amounts_by_type.filter(Transaction.transaction_date <= end_date)
+        amounts_by_type = amounts_by_type.filter(
+            Transaction.transaction_date <= end_date
+        )
     total_income = Decimal("0")
     total_expenses = Decimal("0")
     transaction_count = 0
@@ -757,9 +828,13 @@ def business_summary(
     summary="Get a category financial summary",
     description="Groups an owned business's transactions by category, using Uncategorized for null categories.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "The summary could not be retrieved."
+        ),
     },
 )
 def business_category_summary(
@@ -814,16 +889,28 @@ def business_category_summary(
     summary="Get a monthly financial summary",
     description="Groups an owned business's transactions by calendar month in chronological order.",
     responses={
-        status.HTTP_401_UNAUTHORIZED: error_response("A valid bearer token is required."),
+        status.HTTP_401_UNAUTHORIZED: error_response(
+            "A valid bearer token is required."
+        ),
         status.HTTP_404_NOT_FOUND: error_response("Business not found."),
-        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response("Dates must be valid and start_date must not be later than end_date."),
-        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response("The summary could not be retrieved."),
+        status.HTTP_422_UNPROCESSABLE_CONTENT: error_response(
+            "Dates must be valid and start_date must not be later than end_date."
+        ),
+        status.HTTP_500_INTERNAL_SERVER_ERROR: error_response(
+            "The summary could not be retrieved."
+        ),
     },
 )
 def business_monthly_summary(
     business_id: int,
-    start_date: date | None = Query(default=None, description="Inclusive lower transaction-date bound in YYYY-MM-DD format."),
-    end_date: date | None = Query(default=None, description="Inclusive upper transaction-date bound in YYYY-MM-DD format."),
+    start_date: date | None = Query(
+        default=None,
+        description="Inclusive lower transaction-date bound in YYYY-MM-DD format.",
+    ),
+    end_date: date | None = Query(
+        default=None,
+        description="Inclusive upper transaction-date bound in YYYY-MM-DD format.",
+    ),
     business: Business = Depends(get_owned_business),
     db: Session = Depends(get_db),
 ):
